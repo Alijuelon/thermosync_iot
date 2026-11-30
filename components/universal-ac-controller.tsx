@@ -31,6 +31,8 @@ import {
   buildFullStatePayload,
   getIrChannelInfo,
   hasDuplicateProtocolInHub,
+  DYNAMIC_IR_PROTOCOL_OPTIONS,
+  getDynamicProtocolOption,
   MIN_AC_TEMP,
   MAX_AC_TEMP,
   type ACAppliance,
@@ -58,7 +60,15 @@ interface UniversalACControllerProps {
     message: string;
     latencyMs?: number;
   };
-  onSimulateHeartbeat: (esp32Id: string) => void;
+  onRefreshSync: () => void;
+  onApplyDynamicProtocol?: (params: {
+    esp32Id: string;
+    applianceId?: string;
+    protocol: string;
+    brand: string;
+    bits: number;
+    state: ACState;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export function UniversalACController({
@@ -69,11 +79,16 @@ export function UniversalACController({
   onSelectAppliance,
   onDispatchStateChange,
   syncState,
-  onSimulateHeartbeat,
+  onRefreshSync,
+  onApplyDynamicProtocol,
 }: UniversalACControllerProps) {
   const [showJsonPayload, setShowJsonPayload] = useState(false);
   const [showDuplicateTooltip, setShowDuplicateTooltip] = useState(false);
   const [isSelectOpen, setIsSelectOpen] = useState(false);
+  const [protocolDraftByApp, setProtocolDraftByApp] = useState<
+    Record<string, string>
+  >({});
+  const [isApplyingProto, setIsApplyingProto] = useState(false);
 
   const activeAppliance =
     appliances.find((a) => a.id === selectedApplianceId) || appliances[0];
@@ -421,10 +436,10 @@ export function UniversalACController({
           </div>
           <button
             type="button"
-            onClick={() => onSimulateHeartbeat(parentHub.id)}
+            onClick={onRefreshSync}
             className="min-h-[38px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white px-3.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
-            Pulihkan Hub
+            Cek Ulang
           </button>
         </div>
       )}
@@ -770,6 +785,73 @@ export function UniversalACController({
                 {swing ? 'ON' : 'OFF'}
               </motion.button>
             </div>
+
+            {/* Dynamic Merek & Protokol AC Selector (IRremoteESP8266) */}
+            {onApplyDynamicProtocol && (
+              <div className="pt-2.5 border-t border-slate-100 dark:border-zinc-800 space-y-2">
+                <label
+                  htmlFor="remote-dynamic-protocol"
+                  className="block text-xs font-bold text-slate-700 dark:text-zinc-300"
+                >
+                  Merek &amp; Protokol AC (IRremoteESP8266)
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    id="remote-dynamic-protocol"
+                    value={
+                      protocolDraftByApp[activeAppliance.id] ||
+                      activeAppliance.protocol.toUpperCase()
+                    }
+                    onChange={(e) =>
+                      setProtocolDraftByApp((prev) => ({
+                        ...prev,
+                        [activeAppliance.id]: e.target.value,
+                      }))
+                    }
+                    className="flex-1 min-w-0 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-2.5 text-xs font-semibold text-slate-800 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  >
+                    {DYNAMIC_IR_PROTOCOL_OPTIONS.map((opt) => (
+                      <option key={opt.protocol} value={opt.protocol}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={isApplyingProto}
+                    onClick={async () => {
+                      const chosenProto = (
+                        protocolDraftByApp[activeAppliance.id] ||
+                        activeAppliance.protocol
+                      ).toUpperCase();
+                      const opt = getDynamicProtocolOption(chosenProto);
+                      setIsApplyingProto(true);
+                      try {
+                        await onApplyDynamicProtocol({
+                          esp32Id: activeAppliance.esp32Id,
+                          applianceId: activeAppliance.id,
+                          protocol: opt.protocol,
+                          brand: opt.brand,
+                          bits: opt.bits,
+                          state: {
+                            power,
+                            temp: displayTemp,
+                            mode,
+                            fan,
+                            swing,
+                          },
+                        });
+                      } finally {
+                        setIsApplyingProto(false);
+                      }
+                    }}
+                    className="h-9 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-3 text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors"
+                  >
+                    {isApplyingProto ? 'Mengirim...' : 'Terapkan Protokol'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="pt-2.5 border-t border-slate-100 dark:border-zinc-800 flex items-center justify-between gap-2">
               <button

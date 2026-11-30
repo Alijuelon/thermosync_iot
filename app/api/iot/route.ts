@@ -77,25 +77,43 @@ export async function POST(req: NextRequest) {
         applianceSnapshot,
         nodeSnapshot,
         nextState,
+        protocol: overrideProtocol,
+        brand: overrideBrand,
+        protocolBits: overrideBits,
         source = 'Web',
       } = body as {
         applianceId: string;
         applianceSnapshot?: ACAppliance;
         nodeSnapshot?: ESP32Node;
         nextState: Partial<ACState>;
+        protocol?: string;
+        brand?: string;
+        protocolBits?: number;
         source?: 'Web' | 'Remote Fisik' | 'Scanner';
       };
 
       const dbSnapshot = await fetchAllFromSupabase();
-      const appliance =
+      const baseAppliance =
         dbSnapshot.appliances?.find((a) => a.id === applianceId) ||
         applianceSnapshot;
-      if (!appliance) {
+      if (!baseAppliance) {
         return NextResponse.json(
           { error: 'Perangkat AC tidak ditemukan' },
           { status: 404 }
         );
       }
+
+      const appliance: ACAppliance = {
+        ...baseAppliance,
+        protocol: overrideProtocol
+          ? overrideProtocol.trim().toUpperCase()
+          : baseAppliance.protocol,
+        brand: overrideBrand || baseAppliance.brand,
+        protocolBits:
+          typeof overrideBits === 'number' && overrideBits > 0
+            ? overrideBits
+            : baseAppliance.protocolBits,
+      };
 
       const esp32 =
         dbSnapshot.esp32Nodes?.find((e) => e.id === appliance.esp32Id) ||
@@ -120,7 +138,7 @@ export async function POST(req: NextRequest) {
         actionSummary:
           source === 'Remote Fisik'
             ? `Remote Fisik: ${formatCommandSummary(payload)}`
-            : formatCommandSummary(payload),
+            : `[${payload.protocol}] ${formatCommandSummary(payload)}`,
         payload,
         status: 'pending',
         createdAt: nowIso,
@@ -147,6 +165,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         ok: cmdRes.ok && appRes.ok,
         persisted: cmdRes.ok && appRes.ok,
+        error: cmdRes.error || appRes.error,
         command,
         appliance: updatedAppliance,
       });

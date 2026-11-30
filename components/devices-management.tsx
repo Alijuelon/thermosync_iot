@@ -45,7 +45,6 @@ interface DevicesManagementProps {
   appliances: ACAppliance[];
   nowMs: number;
   onRegenerateToken: (esp32Id: string) => void;
-  onToggleEsp32OnlineStatus: (esp32Id: string) => void;
   onAddEsp32Node: (params: {
     name: string;
     roomLabel: string;
@@ -89,7 +88,6 @@ export function DevicesManagement({
   appliances,
   nowMs,
   onRegenerateToken,
-  onToggleEsp32OnlineStatus,
   onAddEsp32Node,
   onUpdateEsp32Node,
   onDeleteEsp32Node,
@@ -358,10 +356,9 @@ export function DevicesManagement({
 
                 {/* Room Actions */}
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onToggleEsp32OnlineStatus(node.id)}
-                    className={`h-8 inline-flex items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold border transition-colors ${
+                  <span
+                    title="Status sinkron otomatis dengan heartbeat ESP8266"
+                    className={`h-8 inline-flex items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold border ${
                       online
                         ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
                         : 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
@@ -373,7 +370,7 @@ export function DevicesManagement({
                       <WifiOff className="w-3.5 h-3.5" />
                     )}
                     <span>{online ? 'Online' : 'Offline'}</span>
-                  </button>
+                  </span>
 
                   <button
                     type="button"

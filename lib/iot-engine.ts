@@ -72,6 +72,7 @@ export interface LiveAcTelemetryState {
   mode: ACMode;
   fan: FanSpeed;
   protocol: string;
+  updatedAt?: string;
 }
 
 export interface ESP32Node {
@@ -152,6 +153,94 @@ export interface IRProtocolProfile {
   bits: number;
   sampleHex: string;
   notes: string;
+}
+
+export interface DynamicIrProtocolOption {
+  protocol: string;
+  label: string;
+  brand: string;
+  bits: number;
+  isDefault?: boolean;
+}
+
+export const DYNAMIC_IR_PROTOCOL_OPTIONS: DynamicIrProtocolOption[] = [
+  {
+    protocol: 'COOLIX',
+    label: 'COOLIX — Midea MSAF/MSFC (Default)',
+    brand: 'Midea (SKEM)',
+    bits: 24,
+    isDefault: true,
+  },
+  {
+    protocol: 'MIDEA',
+    label: 'MIDEA — Midea Varian Standar',
+    brand: 'Midea',
+    bits: 48,
+  },
+  {
+    protocol: 'DAIKIN',
+    label: 'DAIKIN — Daikin',
+    brand: 'Daikin',
+    bits: 280,
+  },
+  {
+    protocol: 'PANASONIC_AC',
+    label: 'PANASONIC_AC — Panasonic',
+    brand: 'Panasonic',
+    bits: 216,
+  },
+  {
+    protocol: 'LG',
+    label: 'LG — LG',
+    brand: 'LG',
+    bits: 28,
+  },
+  {
+    protocol: 'SAMSUNG_AC',
+    label: 'SAMSUNG_AC — Samsung',
+    brand: 'Samsung',
+    bits: 168,
+  },
+  {
+    protocol: 'SHARP_AC',
+    label: 'SHARP_AC — Sharp',
+    brand: 'Sharp',
+    bits: 104,
+  },
+  {
+    protocol: 'GREE',
+    label: 'GREE — Gree',
+    brand: 'Gree',
+    bits: 64,
+  },
+  {
+    protocol: 'TCL112AC',
+    label: 'TCL112AC — TCL / Changhong',
+    brand: 'TCL',
+    bits: 112,
+  },
+  {
+    protocol: 'HAIER_AC',
+    label: 'HAIER_AC — Haier / Aqua',
+    brand: 'Haier',
+    bits: 104,
+  },
+  {
+    protocol: 'MITSUBISHI_AC',
+    label: 'MITSUBISHI_AC — Mitsubishi Electric',
+    brand: 'Mitsubishi',
+    bits: 144,
+  },
+];
+
+export function getDynamicProtocolOption(
+  protocol: string
+): DynamicIrProtocolOption {
+  const upper = protocol.trim().toUpperCase();
+  return (
+    DYNAMIC_IR_PROTOCOL_OPTIONS.find((opt) => opt.protocol === upper) ||
+    DYNAMIC_IR_PROTOCOL_OPTIONS[0]
+  );
 }
 
 export interface MDNSDiscoveredDevice {
@@ -669,6 +758,66 @@ export function isEsp32Online(lastSeenIso: string, nowMs: number = Date.now()): 
 }
 
 /**
+ * Filters registered ESP8266/ESP32 nodes down to only currently online devices
+ * so offline nodes (and their sensors, PZEM electrical monitoring, and AC cards)
+ * are hidden from the Dashboard.
+ */
+export function getOnlineDashboardNodes<T extends Pick<ESP32Node, 'lastSeen'>>(
+  nodes: T[],
+  nowMs: number = Date.now()
+): T[] {
+  return nodes.filter((node) => isEsp32Online(node.lastSeen, nowMs));
+}
+
+/**
+ * Synchronizes AC appliance state (power, temp, mode, fan) with live ESP8266
+ * telemetry when the hardware telemetry timestamp is strictly newer than the
+ * appliance's last web update.
+ */
+export function syncAppliancesWithLiveTelemetry(
+  appliances: ACAppliance[],
+  nodes: ESP32Node[]
+): ACAppliance[] {
+  const nodeById = new Map<string, ESP32Node>();
+  for (const node of nodes) {
+    nodeById.set(node.id, node);
+  }
+
+  const countByHub = new Map<string, number>();
+  for (const app of appliances) {
+    countByHub.set(app.esp32Id, (countByHub.get(app.esp32Id) || 0) + 1);
+  }
+
+  return appliances.map((app) => {
+    const node = nodeById.get(app.esp32Id);
+    const live = node?.liveAcState;
+    if (!node || !live || !live.updatedAt) return app;
+
+    const liveTs = Date.parse(live.updatedAt);
+    const appTs = Date.parse(app.lastUpdated);
+    if (Number.isNaN(liveTs)) return app;
+    if (!Number.isNaN(appTs) && liveTs <= appTs) return app;
+
+    const isSingleAcHub = (countByHub.get(app.esp32Id) || 0) === 1;
+    const protocolMatches =
+      live.protocol.trim().toUpperCase() === app.protocol.trim().toUpperCase();
+    if (!isSingleAcHub && !protocolMatches) return app;
+
+    return {
+      ...app,
+      state: {
+        ...app.state,
+        power: live.power,
+        temp: clampTemperature(live.temp),
+        mode: live.mode,
+        fan: live.fan,
+      },
+      lastUpdated: live.updatedAt,
+    };
+  });
+}
+
+/**
  * Returns elapsed seconds since the Smart Hub last sent a heartbeat.
  */
 export function getSecondsSinceLastSeen(lastSeenIso: string, nowMs: number = Date.now()): number {
@@ -851,12 +1000,27 @@ export function matchCapturedProtocolToProfile(
     };
   }
 
+  const dynamicOpt = DYNAMIC_IR_PROTOCOL_OPTIONS.find(
+    (opt) => opt.protocol === upper
+  );
+  if (dynamicOpt) {
+    return {
+      id: `prof-dynamic-${upper.toLowerCase()}`,
+      brand: dynamicOpt.brand,
+      protocol: dynamicOpt.protocol,
+      modelSeries: dynamicOpt.label,
+      bits: bits && bits > 0 ? bits : dynamicOpt.bits,
+      sampleHex: rawHex || '0x0',
+      notes: `Protokol standar IRremoteESP8266 (${dynamicOpt.protocol})`,
+    };
+  }
+
   return {
     id: `prof-captured-${upper.toLowerCase() || 'unknown'}`,
     brand: upper || 'AC Custom',
-    protocol: upper || 'MIDEA',
+    protocol: upper || 'COOLIX',
     modelSeries: 'Hasil Pemindaian Remote Fisik (D6)',
-    bits: bits && bits > 0 ? bits : 48,
+    bits: bits && bits > 0 ? bits : 24,
     sampleHex: rawHex || '0x0',
     notes: `Terdeteksi langsung dari sensor IR Receiver D6 (${upper})`,
   };

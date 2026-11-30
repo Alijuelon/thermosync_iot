@@ -1,4 +1,5 @@
 import {
+  syncAppliancesWithLiveTelemetry,
   type ACAppliance,
   type ACMode,
   type ACState,
@@ -208,12 +209,14 @@ export function mergeLiveDeviceData(params: {
     byId.set(row.id, mapDbNodeToDomain(row));
   }
 
+  const hardwareNodeIds = new Set<string>();
+
   for (const dn of params.deviceNodes) {
+    hardwareNodeIds.add(dn.node_id);
     const existing = byId.get(dn.node_id);
-    const dnLastSeen = dn.last_seen || new Date().toISOString();
+    const isExplicitOffline = dn.status?.trim().toLowerCase() === 'offline';
+    const dnLastSeen = isExplicitOffline ? '' : dn.last_seen || '';
     if (existing) {
-      const existingTs = new Date(existing.lastSeen).getTime() || 0;
-      const dnTs = new Date(dnLastSeen).getTime() || 0;
       byId.set(dn.node_id, {
         ...existing,
         name: dn.name || existing.name,
@@ -221,7 +224,8 @@ export function mergeLiveDeviceData(params: {
         wifiSsid: dn.wifi_ssid || existing.wifiSsid,
         firmwareVersion: dn.firmware_version || existing.firmwareVersion,
         deviceToken: dn.device_token || existing.deviceToken,
-        lastSeen: dnTs >= existingTs ? dnLastSeen : existing.lastSeen,
+        // Authentic ESP8266 presence comes from device_nodes/telemetry_logs, not legacy esp32_nodes
+        lastSeen: dnLastSeen,
       });
     } else {
       byId.set(dn.node_id, {
@@ -324,8 +328,10 @@ export function mergeLiveDeviceData(params: {
         humidity: Math.round(Number(l.humidity ?? 0)),
       }));
 
-    const existingTs = new Date(existing.lastSeen).getTime() || 0;
-    const latestTs = new Date(latest.created_at).getTime() || 0;
+    const existingTs = hardwareNodeIds.has(nodeId)
+      ? Date.parse(existing.lastSeen) || 0
+      : 0;
+    const latestTs = Date.parse(latest.created_at) || 0;
 
     byId.set(nodeId, {
       ...existing,
@@ -343,7 +349,8 @@ export function mergeLiveDeviceData(params: {
               temp: Number(latest.ac_temp ?? 24),
               mode: normalizeAcMode(latest.ac_mode),
               fan: normalizeFanSpeed(latest.ac_fan),
-              protocol: latest.ac_protocol || 'DAIKIN',
+              protocol: latest.ac_protocol || 'COOLIX',
+              updatedAt: latest.created_at,
             }
           : existing.liveAcState,
       telemetryHistory:
@@ -560,13 +567,19 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
       createdAt: row.created_at,
     }));
 
+    const mappedAppliances = ((appsRes.data || []) as DbAcApplianceRow[]).map(
+      mapDbApplianceToDomain
+    );
+    const syncedAppliances = syncAppliancesWithLiveTelemetry(
+      mappedAppliances,
+      mergedNodes
+    );
+
     return {
       connected: true,
       schemaReady: true,
       esp32Nodes: mergedNodes,
-      appliances: ((appsRes.data || []) as DbAcApplianceRow[]).map(
-        mapDbApplianceToDomain
-      ),
+      appliances: syncedAppliances,
       commands: ((cmdsRes.data || []) as DbDeviceCommandRow[]).map(
         mapDbCommandToDomain
       ),

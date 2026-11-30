@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isEsp32Online,
+  getOnlineDashboardNodes,
+  syncAppliancesWithLiveTelemetry,
   clampTemperature,
   buildFullStatePayload,
   formatCommandSummary,
@@ -16,6 +18,8 @@ import {
   hasMultipleActiveChannels,
   detectSamePinBrandCollision,
   AC_BRANDS,
+  DYNAMIC_IR_PROTOCOL_OPTIONS,
+  getDynamicProtocolOption,
   matchCapturedProtocolToProfile,
   hasDuplicateProtocolInHub,
 } from './iot-engine';
@@ -183,4 +187,87 @@ test('AC brand catalog includes Midea (SKEM) with COOLIX 24-bit primary and MIDE
   assert.equal(capturedCoolix.protocol, 'COOLIX');
   assert.equal(capturedCoolix.bits, 24);
 });
+
+test('getOnlineDashboardNodes hides offline ESP8266 nodes (>90s) and returns only online nodes', () => {
+  const now = 1_700_000_000_000;
+  const nodes = [
+    { id: 'esp-online', lastSeen: new Date(now - 25_000).toISOString() },
+    { id: 'esp-offline', lastSeen: new Date(now - 180_000).toISOString() },
+    { id: 'esp-empty', lastSeen: '' },
+  ];
+
+  const visible = getOnlineDashboardNodes(nodes, now);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0].id, 'esp-online');
+});
+
+test('syncAppliancesWithLiveTelemetry updates AC state when ESP8266 telemetry is newer and preserves newer Web state', () => {
+  const now = 1_700_000_000_000;
+  const seed = createInitialSeedData(now);
+  const singleApp = {
+    ...seed.appliances[0],
+    esp32Id: 'esp8266-utama',
+    protocol: 'COOLIX',
+    state: { power: false, temp: 24, mode: 'cool' as const, fan: 'auto' as const, swing: false },
+    lastUpdated: new Date(now - 60_000).toISOString(),
+  };
+
+  const nodeWithNewerTelemetry = {
+    ...seed.esp32Nodes[0],
+    id: 'esp8266-utama',
+    liveAcState: {
+      power: true,
+      temp: 22,
+      mode: 'cool' as const,
+      fan: 'high' as const,
+      protocol: 'COOLIX',
+      updatedAt: new Date(now - 10_000).toISOString(),
+    },
+  };
+
+  const synced = syncAppliancesWithLiveTelemetry([singleApp], [nodeWithNewerTelemetry]);
+  assert.equal(synced[0].state.power, true);
+  assert.equal(synced[0].state.temp, 22);
+  assert.equal(synced[0].state.fan, 'high');
+
+  const nodeWithOlderTelemetry = {
+    ...nodeWithNewerTelemetry,
+    liveAcState: {
+      ...nodeWithNewerTelemetry.liveAcState,
+      power: false,
+      temp: 26,
+      updatedAt: new Date(now - 120_000).toISOString(),
+    },
+  };
+
+  const preserved = syncAppliancesWithLiveTelemetry([singleApp], [nodeWithOlderTelemetry]);
+  assert.equal(preserved[0].state.power, false);
+  assert.equal(preserved[0].state.temp, 24);
+});
+
+test('DYNAMIC_IR_PROTOCOL_OPTIONS exposes all 11 standard IRremoteESP8266 protocols with COOLIX default', () => {
+  const protocols = DYNAMIC_IR_PROTOCOL_OPTIONS.map((o) => o.protocol);
+  assert.deepEqual(protocols, [
+    'COOLIX',
+    'MIDEA',
+    'DAIKIN',
+    'PANASONIC_AC',
+    'LG',
+    'SAMSUNG_AC',
+    'SHARP_AC',
+    'GREE',
+    'TCL112AC',
+    'HAIER_AC',
+    'MITSUBISHI_AC',
+  ]);
+  assert.equal(DYNAMIC_IR_PROTOCOL_OPTIONS[0].isDefault, true);
+  assert.equal(getDynamicProtocolOption('HAIER_AC').brand, 'Haier');
+  assert.equal(getDynamicProtocolOption('UNKNOWN_PROTO').protocol, 'COOLIX');
+
+  const haierCaptured = matchCapturedProtocolToProfile('HAIER_AC', 104, '0xA652');
+  assert.equal(haierCaptured.protocol, 'HAIER_AC');
+  assert.equal(haierCaptured.brand, 'Haier');
+});
+
+
 

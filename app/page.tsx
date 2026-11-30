@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   LayoutDashboard,
@@ -27,11 +27,14 @@ import {
   Wind,
   Shield,
   Zap,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import {
   INITIAL_SEED_TIMESTAMP,
   formatTimeHHMMSS,
   isEsp32Online,
+  getOnlineDashboardNodes,
   formatLastSeenLabel,
   buildFullStatePayload,
   formatCommandSummary,
@@ -42,10 +45,14 @@ import {
   formatPzemPower,
   evaluateRssiStatus,
   IR_PROTOCOL_CATALOG,
+  DYNAMIC_IR_PROTOCOL_OPTIONS,
+  getDynamicProtocolOption,
   type ESP32Node,
   type ACAppliance,
   type DeviceCommand,
   type ACState,
+  type ACMode,
+  type FanSpeed,
   type CommandSource,
   type IrTxPin,
   type LearnedIrCode,
@@ -63,7 +70,7 @@ type NavSection = 'dashboard' | 'controller' | 'scanner' | 'devices' | 'history'
 
 export default function ThermoSyncApp() {
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
-  const [isDark, setIsDark] = useState<boolean>(true);
+  const [isDark, setIsDark] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(INITIAL_SEED_TIMESTAMP);
 
   const [esp32Nodes, setEsp32Nodes] = useState<ESP32Node[]>([]);
@@ -71,6 +78,8 @@ export default function ThermoSyncApp() {
   const [commands, setCommands] = useState<DeviceCommand[]>([]);
   const [learnedIrCodes, setLearnedIrCodes] = useState<LearnedIrCode[]>([]);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
+  const [isRefreshingSync, setIsRefreshingSync] = useState<boolean>(false);
+  const refreshBackendRef = useRef<(() => Promise<void>) | null>(null);
 
   const [selectedApplianceId, setSelectedApplianceId] = useState<string>('');
   const [scannerTargetEsp32Id, setScannerTargetEsp32Id] = useState<
@@ -85,6 +94,12 @@ export default function ThermoSyncApp() {
     Record<string, { step: number; total: number }>
   >({});
   const [resettingEnergyNodeId, setResettingEnergyNodeId] = useState<string | null>(
+    null
+  );
+  const [dashboardProtoDrafts, setDashboardProtoDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [applyingProtoAppId, setApplyingProtoAppId] = useState<string | null>(
     null
   );
 
@@ -218,14 +233,34 @@ export default function ThermoSyncApp() {
       }
     };
 
+    refreshBackendRef.current = loadFromBackend;
     void loadFromBackend();
+
+    // Sync live ESP8266 heartbeat, telemetry, and AC state every 10s as fallback to Realtime
+    const syncPollTimer = setInterval(() => {
+      if (!isCancelled) void loadFromBackend();
+    }, 10000);
+
+    // Tick local clock every 5s so offline detection (>90s without heartbeat) updates promptly
     const tickTimer = setInterval(() => {
       if (!isCancelled) setNowMs(Date.now());
-    }, 15000);
+    }, 5000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible' && !isCancelled) {
+        void loadFromBackend();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
     return () => {
       isCancelled = true;
+      refreshBackendRef.current = null;
+      clearInterval(syncPollTimer);
       clearInterval(tickTimer);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (realtimeCleanup) realtimeCleanup();
     };
   }, []);
@@ -337,7 +372,6 @@ export default function ThermoSyncApp() {
       return;
     }
 
-    let latencyMs = 240;
     try {
       const res = await fetch('/api/iot', {
         method: 'POST',
@@ -352,33 +386,34 @@ export default function ThermoSyncApp() {
         }),
       });
       const json = await res.json();
-      if (typeof json?.command?.latencyMs === 'number') {
-        latencyMs = json.command.latencyMs;
+      if (json?.ok && json.command) {
+        setCommands((prev) =>
+          prev.map((c) => (c.id === pendingCmdId ? json.command : c))
+        );
+        setSyncState({
+          status: source === 'Remote Fisik' ? 'remote_synced' : 'confirmed',
+          message:
+            source === 'Remote Fisik'
+              ? 'Sinkronisasi Remote'
+              : 'Terkirim ke ESP8266',
+        });
+        setTimeout(() => {
+          if (refreshBackendRef.current) void refreshBackendRef.current();
+        }, 3200);
+      } else {
+        setSyncState({
+          status: 'timeout_error',
+          message: 'Gagal menyimpan perintah',
+        });
+        showToast('error', json?.error || 'Gagal mengirim perintah ke Supabase.');
       }
     } catch {
-      // Fallback
-    }
-    setTimeout(() => {
-      setCommands((prev) =>
-        prev.map((c) =>
-          c.id === pendingCmdId
-            ? {
-                ...c,
-                status: 'executed',
-                latencyMs,
-                executedAt: new Date(currentTs + latencyMs).toISOString(),
-              }
-            : c
-        )
-      );
-
       setSyncState({
-        status: source === 'Remote Fisik' ? 'remote_synced' : 'confirmed',
-        message:
-          source === 'Remote Fisik' ? 'Sinkronisasi Remote' : 'Tersinkronisasi',
-        latencyMs,
+        status: 'timeout_error',
+        message: 'Koneksi gagal',
       });
-    }, 250);
+      showToast('error', 'Koneksi gagal saat mengirim perintah AC.');
+    }
   };
 
   // Sequential Bulk Power Control (ON or OFF) with Staggered Queue Animation
@@ -428,19 +463,14 @@ export default function ThermoSyncApp() {
     });
   };
 
-  const handleSimulateHeartbeat = (esp32Id: string) => {
-    const nextTs = nowMs + 1000;
-    const nowIso = new Date(nextTs).toISOString();
-    setNowMs(nextTs);
-    setEsp32Nodes((prev) =>
-      prev.map((node) => {
-        if (node.id !== esp32Id) return node;
-        const updated = { ...node, lastSeen: nowIso };
-        persistIotMutation({ action: 'upsert_node', node: updated });
-        return updated;
-      })
-    );
-    showToast('success', 'Smart Hub kembali Online.');
+  const handleRefreshLiveSync = async () => {
+    if (!refreshBackendRef.current) return;
+    setIsRefreshingSync(true);
+    try {
+      await refreshBackendRef.current();
+    } finally {
+      setIsRefreshingSync(false);
+    }
   };
 
   const handleResetEnergyNode = async (node: ESP32Node) => {
@@ -498,13 +528,49 @@ export default function ThermoSyncApp() {
         }
         showToast(
           'success',
-          'Mode Scan Remote D6 diaktifkan. Arahkan remote AC ke sensor VS1838B.'
+          'Mode Learning D6 diaktifkan. Arahkan remote AC ke sensor VS1838B.'
         );
+        setTimeout(() => {
+          if (refreshBackendRef.current) void refreshBackendRef.current();
+        }, 3200);
       } else {
         showToast('error', json?.error || 'Gagal mengaktifkan mode scan IR.');
       }
     } catch {
       showToast('error', 'Koneksi gagal saat mengirim perintah scan IR.');
+    }
+  };
+
+  const handleTriggerTestIrHardware = async (esp32Id: string) => {
+    const node = esp32Nodes.find((n) => n.id === esp32Id);
+    try {
+      const res = await fetch('/api/iot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'hardware_command',
+          esp32Id,
+          esp32Name: node?.name || esp32Id,
+          firmwareCommand: 'test_ir',
+        }),
+      });
+      const json = await res.json();
+      if (json?.ok) {
+        if (json.command) {
+          setCommands((prev) => [json.command, ...prev]);
+        }
+        showToast(
+          'success',
+          'Perintah test_ir dikirim ke ESP8266 (LED IR D2).'
+        );
+        setTimeout(() => {
+          if (refreshBackendRef.current) void refreshBackendRef.current();
+        }, 3200);
+      } else {
+        showToast('error', json?.error || 'Gagal mengirim perintah test_ir.');
+      }
+    } catch {
+      showToast('error', 'Koneksi gagal saat mengirim perintah test_ir.');
     }
   };
 
@@ -515,6 +581,9 @@ export default function ThermoSyncApp() {
     bits: number;
     power: boolean;
     temp: number;
+    mode?: ACMode;
+    fan?: FanSpeed;
+    swing?: boolean;
     label: string;
   }): Promise<{ ok: boolean; error?: string }> => {
     const node = esp32Nodes.find((n) => n.id === params.esp32Id);
@@ -531,6 +600,9 @@ export default function ThermoSyncApp() {
           bits: params.bits,
           power: params.power,
           temp: params.temp,
+          mode: params.mode || 'cool',
+          fan: params.fan || 'auto',
+          swing: params.swing ?? false,
           label: params.label,
         }),
       });
@@ -541,8 +613,11 @@ export default function ThermoSyncApp() {
         }
         showToast(
           'success',
-          `Sinyal tes ${params.protocol} dikirim ke ${node?.name || params.esp32Id}.`
+          `Sinyal ${params.protocol} dikirim ke ${node?.name || params.esp32Id}.`
         );
+        setTimeout(() => {
+          if (refreshBackendRef.current) void refreshBackendRef.current();
+        }, 3200);
         return { ok: true };
       }
       return { ok: false, error: json?.error || 'Gagal mengirim sinyal IR.' };
@@ -551,26 +626,81 @@ export default function ThermoSyncApp() {
     }
   };
 
-  const handleToggleEsp32OnlineStatus = (esp32Id: string) => {
-    const nextTs = nowMs + 1000;
-    setNowMs(nextTs);
-    setEsp32Nodes((prev) =>
-      prev.map((node) => {
-        if (node.id !== esp32Id) return node;
-        const currentlyOnline = isEsp32Online(node.lastSeen, nowMs);
-        const nextLastSeen = currentlyOnline
-          ? new Date(nextTs - 5 * 60 * 1000).toISOString()
-          : new Date(nextTs).toISOString();
-        const updated = { ...node, lastSeen: nextLastSeen };
-        persistIotMutation({ action: 'upsert_node', node: updated });
-        showToast(
-          currentlyOnline ? 'warning' : 'success',
-          `${node.name}: ${currentlyOnline ? 'Offline' : 'Online'}`
-        );
-        return updated;
-      })
-    );
+  const handleApplyDynamicProtocol = async (params: {
+    esp32Id: string;
+    applianceId?: string;
+    protocol: string;
+    brand: string;
+    bits: number;
+    state: ACState;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const targetApp = params.applianceId
+      ? appliances.find((a) => a.id === params.applianceId)
+      : appliances.find((a) => a.esp32Id === params.esp32Id);
+    const parentNode = esp32Nodes.find((n) => n.id === params.esp32Id);
+
+    if (targetApp) {
+      setApplyingProtoAppId(targetApp.id);
+      try {
+        const res = await fetch('/api/iot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'queue_command',
+            applianceId: targetApp.id,
+            applianceSnapshot: targetApp,
+            nodeSnapshot: parentNode,
+            nextState: params.state,
+            protocol: params.protocol,
+            brand: params.brand,
+            protocolBits: params.bits,
+            source: 'Scanner',
+          }),
+        });
+        const json = await res.json();
+        if (json?.ok) {
+          if (json.appliance) {
+            setAppliances((prev) =>
+              prev.map((a) => (a.id === targetApp.id ? json.appliance : a))
+            );
+          }
+          if (json.command) {
+            setCommands((prev) => [json.command, ...prev]);
+          }
+          showToast(
+            'success',
+            `Protokol ${params.protocol} diterapkan pada ${targetApp.name} & dikirim ke ESP8266.`
+          );
+          setTimeout(() => {
+            if (refreshBackendRef.current) void refreshBackendRef.current();
+          }, 3200);
+          return { ok: true };
+        }
+        showToast('error', json?.error || 'Gagal menerapkan protokol AC.');
+        return { ok: false, error: json?.error };
+      } catch {
+        showToast('error', 'Koneksi gagal saat menerapkan protokol AC.');
+        return { ok: false, error: 'Koneksi gagal' };
+      } finally {
+        setApplyingProtoAppId(null);
+      }
+    }
+
+    return handleSendTestIrSignal({
+      esp32Id: params.esp32Id,
+      brand: params.brand,
+      protocol: params.protocol,
+      bits: params.bits,
+      power: params.state.power,
+      temp: params.state.temp,
+      mode: params.state.mode,
+      fan: params.state.fan,
+      swing: params.state.swing,
+      label: `Terapkan Protokol ${params.protocol} · ${params.state.power ? 'ON' : 'OFF'} · ${params.state.temp}°C`,
+    });
   };
+
+
 
   const handleSaveScannedAppliance = (params: {
     esp32Id: string;
@@ -810,17 +940,10 @@ export default function ThermoSyncApp() {
     }
   };
 
-  const onlineHubCount = userEsp32Nodes.filter((n) =>
-    isEsp32Online(n.lastSeen, nowMs)
-  ).length;
-  const activeAcCount = userAppliances.filter((a) => a.state.power).length;
-  const avgRoomTemp =
-    userEsp32Nodes.length > 0
-      ? (
-          userEsp32Nodes.reduce((sum, n) => sum + n.temperature, 0) /
-          userEsp32Nodes.length
-        ).toFixed(1)
-      : '25.0';
+  const onlineDashboardNodes = getOnlineDashboardNodes(userEsp32Nodes, nowMs);
+  const offlineDashboardNodes = userEsp32Nodes.filter(
+    (n) => !isEsp32Online(n.lastSeen, nowMs)
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-zinc-950 text-slate-900 dark:text-zinc-50 pb-20 lg:pb-10">
@@ -996,30 +1119,32 @@ export default function ThermoSyncApp() {
                     </h1>
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setActiveNav('controller')}
-                      className="h-9 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 text-xs font-bold text-slate-800 dark:text-zinc-100 whitespace-nowrap shadow-2xs"
-                    >
-                      <Sliders className="w-3.5 h-3.5 text-sky-500" />
-                      <span>Remote</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScannerTargetEsp32Id(undefined);
-                        setActiveNav('scanner');
-                      }}
-                      className="h-9 inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-3 text-xs font-bold whitespace-nowrap shadow-xs"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Tambah AC</span>
-                    </button>
-                  </div>
+                  {onlineDashboardNodes.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveNav('controller')}
+                        className="h-9 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 text-xs font-bold text-slate-800 dark:text-zinc-100 whitespace-nowrap shadow-2xs"
+                      >
+                        <Sliders className="w-3.5 h-3.5 text-sky-500" />
+                        <span>Remote</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScannerTargetEsp32Id(undefined);
+                          setActiveNav('scanner');
+                        }}
+                        className="h-9 inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-3 text-xs font-bold whitespace-nowrap shadow-xs"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Tambah AC</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {/* Room AC Control Card */}
+                {/* Room AC Control Card — Strictly Synchronized with Online ESP8266 */}
                 <section className="space-y-4">
                   {isLoadingData ? (
                     <div className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-10 text-center space-y-3 shadow-sm">
@@ -1054,9 +1179,73 @@ export default function ThermoSyncApp() {
                         </button>
                       </div>
                     </div>
+                  ) : onlineDashboardNodes.length === 0 ? (
+                    <div className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-8 sm:p-12 text-center space-y-5 shadow-sm">
+                      <div className="w-14 h-14 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-500 flex items-center justify-center mx-auto">
+                        <WifiOff className="w-6 h-6" />
+                      </div>
+                      <div className="space-y-1.5 max-w-md mx-auto">
+                        <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-50">
+                          ESP8266 Sedang Offline
+                        </h2>
+                        <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400 leading-relaxed">
+                          Monitoring suhu, listrik AC, dan kontrol unit AC
+                          disembunyikan otomatis hingga ESP8266 kembali terhubung
+                          ke WiFi dan mengirim heartbeat.
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {offlineDashboardNodes.map((offNode) => (
+                          <span
+                            key={offNode.id}
+                            className="inline-flex items-center gap-2 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-3 py-1.5 text-xs text-slate-600 dark:text-zinc-300"
+                          >
+                            <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                            <span className="font-semibold text-slate-800 dark:text-zinc-100">
+                              {offNode.name.replace(/^Smart Hub\s*[—-]\s*/i, '')}
+                            </span>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-zinc-700">
+                              ·
+                            </span>
+                            <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                              Terakhir aktif {formatLastSeenLabel(offNode.lastSeen, nowMs)}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          disabled={isRefreshingSync}
+                          onClick={() => void handleRefreshLiveSync()}
+                          className="h-10 inline-flex items-center gap-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-4 text-xs font-bold shadow-xs disabled:opacity-60 transition-colors"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              isRefreshingSync ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>
+                            {isRefreshingSync
+                              ? 'Memeriksa...'
+                              : 'Cek Ulang Koneksi'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveNav('devices')}
+                          className="h-10 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 px-4 text-xs font-bold transition-colors"
+                        >
+                          <Cpu className="w-3.5 h-3.5 text-sky-500" />
+                          <span>Buka Devices</span>
+                        </button>
+                      </div>
+                    </div>
                   ) : (
-                    userEsp32Nodes.map((node) => {
-                    const online = isEsp32Online(node.lastSeen, nowMs);
+                    onlineDashboardNodes.map((node) => {
+                    const online = true;
                     const roomAppliances = userAppliances.filter(
                       (a) => a.esp32Id === node.id
                     );
@@ -1169,15 +1358,7 @@ export default function ThermoSyncApp() {
                                 )}
                               </div>
 
-                              {!online ? (
-                                <button
-                                  type="button"
-                                  onClick={() => handleSimulateHeartbeat(node.id)}
-                                  className="h-12 sm:h-14 w-full sm:w-auto rounded-2xl bg-sky-500 hover:bg-sky-400 text-white px-6 text-sm sm:text-base font-bold transition-colors shadow-xs"
-                                >
-                                  Pulihkan Koneksi
-                                </button>
-                              ) : isConfirmingBulkOff ? (
+                              {isConfirmingBulkOff ? (
                                 <div className="min-h-[48px] sm:min-h-[56px] flex flex-wrap items-center justify-between sm:justify-start gap-2.5 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm">
                                   <span className="font-semibold text-rose-700 dark:text-rose-300">
                                     Matikan {activeHubAcs.length} AC?
@@ -1327,6 +1508,58 @@ export default function ThermoSyncApp() {
                                   )}
                                 </div>
 
+                                {/* Dynamic Protocol Quick Selector (Metode 1 on Dashboard AC Card) */}
+                                <div className="flex items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-zinc-800/70">
+                                  <select
+                                    aria-label={`Protokol IR ${ac.name}`}
+                                    value={
+                                      dashboardProtoDrafts[ac.id] ||
+                                      ac.protocol.toUpperCase()
+                                    }
+                                    onChange={(e) =>
+                                      setDashboardProtoDrafts((prev) => ({
+                                        ...prev,
+                                        [ac.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="flex-1 min-w-0 h-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 text-[11px] font-semibold text-slate-700 dark:text-zinc-200"
+                                  >
+                                    {DYNAMIC_IR_PROTOCOL_OPTIONS.map((opt) => (
+                                      <option
+                                        key={opt.protocol}
+                                        value={opt.protocol}
+                                      >
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={applyingProtoAppId === ac.id}
+                                    onClick={() => {
+                                      const chosenProto = (
+                                        dashboardProtoDrafts[ac.id] ||
+                                        ac.protocol
+                                      ).toUpperCase();
+                                      const opt =
+                                        getDynamicProtocolOption(chosenProto);
+                                      void handleApplyDynamicProtocol({
+                                        esp32Id: ac.esp32Id,
+                                        applianceId: ac.id,
+                                        protocol: opt.protocol,
+                                        brand: opt.brand,
+                                        bits: opt.bits,
+                                        state: ac.state,
+                                      });
+                                    }}
+                                    className="h-8 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 px-2.5 text-[11px] font-bold text-sky-600 dark:text-sky-400 whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors"
+                                  >
+                                    {applyingProtoAppId === ac.id
+                                      ? '...'
+                                      : 'Terapkan'}
+                                  </button>
+                                </div>
+
                                 {/* Bottom Row: Target Temperature & Link to /control/[applianceId] */}
                                 <div className="flex items-center justify-between pt-2.5 border-t border-slate-200/60 dark:border-zinc-800/70">
                                   <div className="flex items-center gap-2 font-mono tabular-nums text-xs">
@@ -1409,7 +1642,8 @@ export default function ThermoSyncApp() {
                   onSelectAppliance={setSelectedApplianceId}
                   onDispatchStateChange={handleDispatchStateChange}
                   syncState={syncState}
-                  onSimulateHeartbeat={handleSimulateHeartbeat}
+                  onRefreshSync={() => void handleRefreshLiveSync()}
+                  onApplyDynamicProtocol={handleApplyDynamicProtocol}
                 />
               </motion.div>
             )}
@@ -1426,11 +1660,15 @@ export default function ThermoSyncApp() {
                 <AutomaticScannerWizard
                   esp32Nodes={userEsp32Nodes}
                   appliances={userAppliances}
+                  commands={userCommands}
                   learnedIrCodes={learnedIrCodes}
                   initialEsp32Id={scannerTargetEsp32Id}
                   nowMs={nowMs}
+                  onRefreshSync={handleRefreshLiveSync}
                   onTriggerLearnIr={handleTriggerLearnIr}
+                  onTriggerTestIrHardware={handleTriggerTestIrHardware}
                   onSendTestIrSignal={handleSendTestIrSignal}
+                  onApplyDynamicProtocol={handleApplyDynamicProtocol}
                   onSaveScannedAppliance={handleSaveScannedAppliance}
                 />
               </motion.div>
@@ -1450,7 +1688,6 @@ export default function ThermoSyncApp() {
                   appliances={userAppliances}
                   nowMs={nowMs}
                   onRegenerateToken={handleRegenerateToken}
-                  onToggleEsp32OnlineStatus={handleToggleEsp32OnlineStatus}
                   onAddEsp32Node={handleAddEsp32Node}
                   onUpdateEsp32Node={handleUpdateEsp32Node}
                   onDeleteEsp32Node={handleDeleteEsp32Node}

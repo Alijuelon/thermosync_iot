@@ -53,7 +53,7 @@ export default function RootLayout({
   return (
     <html
       lang="id"
-      className={`dark ${outfit.variable} ${dmSans.variable} ${ibmPlexMono.variable}`}
+      className={`${outfit.variable} ${dmSans.variable} ${ibmPlexMono.variable}`}
       suppressHydrationWarning
     >
       <body

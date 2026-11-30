@@ -218,6 +218,56 @@ test('merges live device_nodes and telemetry_logs from final firmware v2.7.3', a
   assert.equal(node.pzem?.pf, 0.03);
   assert.equal(node.telemetryHistory.length, 2);
   assert.equal(node.liveAcState?.protocol, 'DAIKIN');
+  assert.equal(node.liveAcState?.updatedAt, '2026-11-23T17:59:10.263902+00:00');
 });
+
+test('mergeLiveDeviceData keeps authentic ESP8266 offline status even if legacy esp32_nodes has newer timestamp', async () => {
+  const { mergeLiveDeviceData } = await import('./supabase-iot-repo');
+  const { isEsp32Online } = await import('./iot-engine');
+
+  const nowMs = Date.parse('2026-11-24T11:30:00.000Z');
+  const merged = mergeLiveDeviceData({
+    legacyNodes: [
+      {
+        id: 'esp8266-utama',
+        user_id: 'user-demo-1',
+        name: 'ESP8266 Utama',
+        room_label: 'Ruangan Utama',
+        mac_address: '',
+        ip_address: '172.16.40.61',
+        firmware_version: 'v3.0.0-esp8266-coolix-final',
+        device_token: 'ts_live_esp8266_utama',
+        token_hash: 'ts_live_esp8266_utama',
+        last_seen: '2026-11-24T11:29:55.000Z', // Stale/simulated legacy timestamp
+        temperature: 26.6,
+        humidity: 55,
+        telemetry_history: [],
+      },
+    ],
+    deviceNodes: [
+      {
+        node_id: 'esp8266-utama',
+        name: 'ESP8266 Utama (AC Midea)',
+        firmware_version: 'v3.0.0-esp8266-coolix-final',
+        status: 'online',
+        last_seen: '2026-11-24T11:20:00.000Z', // 10 minutes ago -> Offline!
+      },
+    ],
+    telemetryLogs: [
+      {
+        id: 10,
+        node_id: 'esp8266-utama',
+        temperature: 26.6,
+        humidity: 55,
+        created_at: '2026-11-24T11:20:10.000Z', // 9m50s ago -> Offline!
+      },
+    ],
+  });
+
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].lastSeen, '2026-11-24T11:20:10.000Z');
+  assert.equal(isEsp32Online(merged[0].lastSeen, nowMs), false);
+});
+
 
 
