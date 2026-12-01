@@ -22,6 +22,8 @@ import {
   getDynamicProtocolOption,
   matchCapturedProtocolToProfile,
   hasDuplicateProtocolInHub,
+  formatFriendlyDeviceName,
+  formatFriendlyCommandSummary,
 } from './iot-engine';
 
 test('FR-B1: isEsp32Online detects online within 90 seconds and offline after 90 seconds', () => {
@@ -245,10 +247,12 @@ test('syncAppliancesWithLiveTelemetry updates AC state when ESP8266 telemetry is
   assert.equal(preserved[0].state.temp, 24);
 });
 
-test('DYNAMIC_IR_PROTOCOL_OPTIONS exposes all 11 standard IRremoteESP8266 protocols with COOLIX default', () => {
+test('DYNAMIC_IR_PROTOCOL_OPTIONS exposes all standard IRremoteESP8266 protocols including KELON168/KELON with COOLIX default', () => {
   const protocols = DYNAMIC_IR_PROTOCOL_OPTIONS.map((o) => o.protocol);
   assert.deepEqual(protocols, [
     'COOLIX',
+    'KELON168',
+    'KELON',
     'MIDEA',
     'DAIKIN',
     'PANASONIC_AC',
@@ -262,12 +266,55 @@ test('DYNAMIC_IR_PROTOCOL_OPTIONS exposes all 11 standard IRremoteESP8266 protoc
   ]);
   assert.equal(DYNAMIC_IR_PROTOCOL_OPTIONS[0].isDefault, true);
   assert.equal(getDynamicProtocolOption('HAIER_AC').brand, 'Haier');
+  assert.equal(getDynamicProtocolOption('KELON168').bits, 168);
   assert.equal(getDynamicProtocolOption('UNKNOWN_PROTO').protocol, 'COOLIX');
 
   const haierCaptured = matchCapturedProtocolToProfile('HAIER_AC', 104, '0xA652');
   assert.equal(haierCaptured.protocol, 'HAIER_AC');
   assert.equal(haierCaptured.brand, 'Haier');
+
+  const kelonCaptured = matchCapturedProtocolToProfile('KELON168', 168, '0x8306');
+  assert.equal(kelonCaptured.protocol, 'KELON168');
+  assert.equal(kelonCaptured.bits, 168);
 });
+
+test('formatFriendlyDeviceName and formatFriendlyCommandSummary translate hardware terms into everyday user language', () => {
+  assert.equal(
+    formatFriendlyDeviceName('ESP8266 Utama (AC Midea)'),
+    'Perangkat Utama (AC Midea)'
+  );
+  assert.equal(
+    formatFriendlyDeviceName('Smart Hub — Kamar Utama'),
+    'Kamar Utama'
+  );
+  assert.equal(formatFriendlyDeviceName(''), 'Perangkat Utama');
+
+  assert.equal(
+    formatFriendlyCommandSummary('Aktifkan Mode Learning IR (D6)'),
+    'Scan Sinyal Remote'
+  );
+  assert.equal(
+    formatFriendlyCommandSummary('stop_learn_ir'),
+    'Hentikan Scan Remote'
+  );
+  assert.equal(
+    formatFriendlyCommandSummary('replay_ir'),
+    'Pancar Ulang Sinyal Remote'
+  );
+  assert.equal(
+    formatFriendlyCommandSummary('Kirim Sinyal Uji IR Langsung (D2)'),
+    'Tes Sinyal ke AC'
+  );
+  assert.equal(
+    formatFriendlyCommandSummary('Reset Energi Kumulatif (kWh -> 0)'),
+    'Reset Pemakaian Listrik (kWh)'
+  );
+  assert.equal(
+    formatFriendlyCommandSummary('[CH 1] Power ON • 24°C • Mode Cool'),
+    'Power ON • 24°C • Mode Cool'
+  );
+});
+
 
 
 

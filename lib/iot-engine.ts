@@ -106,6 +106,7 @@ export interface LearnedIrCode {
   protocol: string;
   rawHex: string;
   bits: number;
+  rawData?: string;
   createdAt: string;
 }
 
@@ -128,6 +129,7 @@ export interface FullStateIRPayload extends ACState {
   freqKhz: 38;
   gpioTx: IrTxPin;
   iracClass: 'IRac';
+  raw_data?: string;
 }
 
 export interface DeviceCommand {
@@ -170,6 +172,18 @@ export const DYNAMIC_IR_PROTOCOL_OPTIONS: DynamicIrProtocolOption[] = [
     brand: 'Midea (SKEM)',
     bits: 24,
     isDefault: true,
+  },
+  {
+    protocol: 'KELON168',
+    label: 'KELON168 — Kelon / Hisense / Midea Varian (168-bit)',
+    brand: 'Hisense',
+    bits: 168,
+  },
+  {
+    protocol: 'KELON',
+    label: 'KELON — Kelon Standar (48-bit)',
+    brand: 'Hisense',
+    bits: 48,
   },
   {
     protocol: 'MIDEA',
@@ -1019,10 +1033,10 @@ export function matchCapturedProtocolToProfile(
     id: `prof-captured-${upper.toLowerCase() || 'unknown'}`,
     brand: upper || 'AC Custom',
     protocol: upper || 'COOLIX',
-    modelSeries: 'Hasil Pemindaian Remote Fisik (D6)',
+    modelSeries: 'Hasil Pemindaian Remote Fisik',
     bits: bits && bits > 0 ? bits : 24,
     sampleHex: rawHex || '0x0',
-    notes: `Terdeteksi langsung dari sensor IR Receiver D6 (${upper})`,
+    notes: `Terdeteksi langsung dari remote fisik (${upper})`,
   };
 }
 
@@ -1289,5 +1303,61 @@ export function evaluateFrequencyStatus(
   }
   return { label: 'Anomali', tone: 'alert' };
 }
+
+/**
+ * Formats hardware/database device names (e.g. "ESP8266 Utama (AC Midea)")
+ * into natural user-facing Indonesian labels ("Perangkat Utama (AC Midea)").
+ */
+export function formatFriendlyDeviceName(rawName?: string | null): string {
+  if (!rawName || !rawName.trim()) return 'Perangkat Utama';
+  const cleaned = rawName
+    .trim()
+    .replace(/^Smart Hub\s*[—-]\s*/i, '')
+    .replace(/\bNodeMCU\s+ESP8266\b/gi, 'Perangkat')
+    .replace(/\bESP8266\b/gi, 'Perangkat')
+    .replace(/\bESP32\b/gi, 'Perangkat')
+    .replace(/\bSmart Hub\b/gi, 'Perangkat')
+    .replace(/\bNode\b/gi, 'Perangkat')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || 'Perangkat Utama';
+}
+
+/**
+ * Formats technical hardware command summaries (e.g. "Aktifkan Mode Learning IR (D6)")
+ * into everyday user language ("Scan Sinyal Remote").
+ */
+export function formatFriendlyCommandSummary(rawSummary?: string | null): string {
+  if (!rawSummary || !rawSummary.trim()) return 'Perintah Perangkat';
+  const text = rawSummary.trim();
+
+  if (/Hentikan Scan/i.test(text) || /^stop_learn_ir$/i.test(text)) {
+    return 'Hentikan Scan Remote';
+  }
+  if (/Pancar Ulang/i.test(text) || /^replay_ir$/i.test(text)) {
+    return 'Pancar Ulang Sinyal Remote';
+  }
+  if (/Mode Learning IR/i.test(text) || /^learn_ir$/i.test(text)) {
+    return 'Scan Sinyal Remote';
+  }
+  if (/Sinyal Uji IR/i.test(text) || /^test_ir$/i.test(text)) {
+    return 'Tes Sinyal ke AC';
+  }
+  if (/Reset Energi Kumulatif/i.test(text) || /^reset_energy$/i.test(text)) {
+    return 'Reset Pemakaian Listrik (kWh)';
+  }
+
+  return text
+    .replace(/\[CH\s*\d+\]\s*/gi, '')
+    .replace(/\s*\(D\d+\)/gi, '')
+    .replace(/\bIR Receiver\s*D\d+\b/gi, 'Sensor Remote')
+    .replace(/\bIR Transmitter\s*D\d+\b/gi, 'Pemancar Sinyal')
+    .replace(/\bPZEM-004T(?:\s*v4\.0)?\b/gi, 'Sensor Listrik')
+    .replace(/\bESP8266\b/gi, 'Perangkat')
+    .replace(/\bESP32\b/gi, 'Perangkat')
+    .replace(/\bSmart Bruteforce(?:\s*\(CH\s*\d+\))?:\s*/gi, 'Scan Remote: ')
+    .trim();
+}
+
 
 

@@ -5,7 +5,9 @@ export function generateEsp8266FirmwareCode(params: {
   nodeId?: string;
 }): string {
   const safeNodeId = (params.nodeId || 'esp8266-utama').trim();
-  const safeNodeName = (params.esp32Name || 'ESP8266 Utama').trim();
+  const safeNodeName = (
+    params.esp32Name || 'ESP8266 Utama (Smart AC Controller)'
+  ).trim();
   const safeToken = (params.deviceToken || 'ts_live_esp8266_utama').trim();
 
   return `/**
@@ -13,31 +15,26 @@ export function generateEsp8266FirmwareCode(params: {
  * ThermoSync IoT — Universal Smart AC Controller Firmware (ESP8266 + Supabase)
  * ============================================================================
  * Target Board : NodeMCU ESP8266 V3 (ESP-12E) / Wemos D1 Mini
+ * Unit AC      : Multi-Protokol (COOLIX, KELON168, MIDEA, DAIKIN, dll.)
  * Node ID      : ${safeNodeId}
- * Area / Unit  : ${safeNodeName}
- * Mode Koneksi : Langsung ke Supabase REST API (Real-Time)
- * Mendukung    : 24 Merek AC (Daikin, Panasonic, Sharp, LG, Gree, Samsung,
- *                Mitsubishi, Toshiba, Polytron, Aqua, Haier, Midea, AUX,
- *                Changhong, TCL, Hisense, Hitachi, Fujitsu, Carrier, Akari,
- *                Denpoo, Sanken, Electrolux, York)
- *
- * Library Wajib (Install via Arduino IDE Library Manager):
- *   1. IRremoteESP8266 (by David Conran, Sebastien Warin) >= v2.8.6
- *   2. ArduinoJson (by Benoit Blanchon) >= v7.0.0
- *   3. DHT sensor library (by Adafruit) + Adafruit Unified Sensor
  *
  * Pinout Hardware Terverifikasi (ESP8266):
  *   - DHT22 Sensor Suhu       -> D7 (GPIO 13)
  *   - IR Receiver (VS1838B)   -> D6 (GPIO 12)
  *   - IR Transmitter (LED IR) -> D2 (GPIO 4)
- *   - LED Biru Bawaan Board   -> D4 (GPIO 2)  [Active LOW - Indikator Status]
+ *   - PZEM-004T TX            -> D1 (GPIO 5 / RX SoftwareSerial)
+ *   - PZEM-004T RX            -> D4 (GPIO 2 / TX SoftwareSerial)
+ *   - LED Indikator Merah     -> D3 (GPIO 0)
  * ============================================================================
  */
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
+#include <ESP8266WiFiMulti.h>
 #include <ESP8266HTTPClient.h>
 #include <WiFiClientSecureBearSSL.h>
+#include <SoftwareSerial.h>
+#include <PZEM004Tv30.h>
 #include <ArduinoJson.h>
 #include <DHT.h>
 #include <IRremoteESP8266.h>
@@ -52,485 +49,652 @@ export function generateEsp8266FirmwareCode(params: {
 #define DHTTYPE         DHT22
 #define IR_RECV_PIN     12   // D6 = GPIO 12 (IR Receiver VS1838B)
 #define IR_SEND_PIN     4    // D2 = GPIO 4  (IR Transmitter LED IR)
-#define LED_BOARD       2    // D4 = GPIO 2  (LED Biru Bawaan ESP8266, Active LOW)
+#define PZEM_RX_PIN     5    // D1 = GPIO 5  (Hubungkan ke TX PZEM-004T)
+#define PZEM_TX_PIN     2    // D4 = GPIO 2  (Hubungkan ke RX PZEM-004T)
+#define LED_MERAH_PIN   0    // D3 = GPIO 0  (LED Indikator Merah Eksternal)
 
-// ======================= 2. KREDENSIAL WIFI & SUPABASE ======================
-const char* WIFI_SSID     = "Selese_3";
-const char* WIFI_PASSWORD = "Seleseselese";
-
+// ======================= 2. KREDENSIAL SUPABASE =============================
 const char* SUPABASE_URL  = "https://yxjouwqlhxyavkvacffm.supabase.co/rest/v1";
 const char* SUPABASE_KEY  = "sb_publishable_5Seo0EalLnpxVHfGbpS_pQ_w5bS7AJj";
 
 const char* NODE_ID       = "${safeNodeId}";
 const char* NODE_NAME     = "${safeNodeName}";
 const char* DEVICE_TOKEN  = "${safeToken}";
-const char* FIRMWARE_VER  = "v2.6.0-esp8266-supabase";
+const char* FIRMWARE_VER  = "v3.1.3-esp8266-scanner";
 
-// ======================= 3. INISIALISASI OBJEK ==============================
+// ======================= 3. KONFIGURASI SEMUA WIFI ==========================
+struct WiFiNetwork {
+  const char* ssid;
+  const char* password;
+};
+
+WiFiNetwork wifiList[] = {
+  {"HOTSPOT_POLBENG", ""},
+  {"Selese",          "Selesebersama1998"},
+  {"Selese_1",        "Selesebersama1998"},
+  {"Selese_3",        "Seleseselese"}
+};
+const int WIFI_COUNT = sizeof(wifiList) / sizeof(wifiList[0]);
+
+// ======================= 4. KONFIGURASI AC & INTERVAL =======================
+decode_type_t acProtocol = decode_type_t::COOLIX;
+const uint16_t kCaptureBufferSize = 1024;
+const uint8_t  kTimeout = 50;
+
+const unsigned long TELEMETRY_INTERVAL = 30000; // Kirim data sensor tiap 30 detik
+const unsigned long COMMAND_INTERVAL   = 3000;  // Cek perintah dashboard tiap 3 detik
+const unsigned long HEARTBEAT_INTERVAL = 60000; // Update status online node tiap 60 detik
+const unsigned long SCAN_TIMEOUT_MS    = 30000; // Batas waktu mode scan remote 30 detik
+
+unsigned long lastTelemetryTime = 0;
+unsigned long lastCommandTime   = 0;
+unsigned long lastHeartbeatTime = 0;
+unsigned long scanStartTime     = 0;
+
+// State Lokal AC
+bool    acPower      = false;
+uint8_t acTemp       = 24;
+String  acMode       = "cool";
+String  acFan        = "auto";
+bool    acSwing      = false;
+bool    learningMode = false;
+
+// Penyimpanan sinyal RAW terakhir di RAM untuk fitur Replay langsung
+uint16_t lastCapturedRaw[512];
+uint16_t lastCapturedRawLen = 0;
+
+// ======================= 5. INISIALISASI OBJEK ==============================
+ESP8266WiFiMulti wifiMulti;
 DHT dht(DHTPIN, DHTTYPE);
 IRac ac(IR_SEND_PIN);
-
-const uint16_t kCaptureBufferSize = 1024;
-const uint8_t kTimeout = 50; // 50ms cukup untuk frame panjang AC (hingga 280-bit)
+IRsend irsend(IR_SEND_PIN);
 IRrecv irrecv(IR_RECV_PIN, kCaptureBufferSize, kTimeout, true);
 decode_results results;
 
-BearSSL::WiFiClientSecure secureClient;
+SoftwareSerial pzemSWSerial(PZEM_RX_PIN, PZEM_TX_PIN);
+PZEM004Tv30 pzem(pzemSWSerial);
 
-struct TelemetryPoint {
-  char timeLabel[8];
-  float temp;
-  int hum;
-};
-
-const int MAX_HISTORY = 12;
-TelemetryPoint telemetryHistory[MAX_HISTORY];
-int historyCount = 0;
-
-unsigned long lastPollMs      = 0;
-unsigned long lastTelemetryMs = 0;
-unsigned long lastIrScanMs    = 0;
-unsigned long lastWifiCheckMs = 0;
-
-const unsigned long POLL_INTERVAL_MS      = 2000;  // Cek antrean perintah AC tiap 2 detik
-const unsigned long TELEMETRY_INTERVAL_MS = 30000; // Kirim suhu & kelembapan DHT22 tiap 30 detik
-const unsigned long IR_SCAN_DEBOUNCE_MS   = 700;   // Cegah duplikasi saat tombol remote ditahan
-
-// ======================= 4. INDIKATOR LED & WAKTU WIB =======================
-void kedipLED(int jumlah, int jedaMs) {
-  for (int i = 0; i < jumlah; i++) {
-    digitalWrite(LED_BOARD, LOW);  // Nyala (Active LOW)
-    delay(jedaMs);
-    digitalWrite(LED_BOARD, HIGH); // Mati
-    delay(jedaMs);
+// ======================= 6. FUNGSI INDIKATOR LED ============================
+void blinkLED(int times, int delayMs = 80) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(LED_MERAH_PIN, HIGH);
+    delay(delayMs);
+    digitalWrite(LED_MERAH_PIN, LOW);
+    delay(delayMs);
   }
 }
 
-void getWibTimeLabel(char* outBuf, size_t bufSize) {
-  time_t nowSec = time(nullptr);
-  if (nowSec > 1700000000) {
-    struct tm* tInfo = localtime(&nowSec);
-    snprintf(outBuf, bufSize, "%02d:%02d", tInfo->tm_hour, tInfo->tm_min);
-  } else {
-    unsigned long mins = (millis() / 60000UL) % 60UL;
-    unsigned long secs = (millis() / 1000UL) % 60UL;
-    snprintf(outBuf, bufSize, "%02lu:%02lu", mins, secs);
+// ======================= 7. PEMETAAN PROTOKOL & KONTROL IR AC ===============
+decode_type_t resolveProtocolFromName(const String& protoStr) {
+  String upper = protoStr;
+  upper.trim();
+  upper.toUpperCase();
+
+  if (upper == "COOLIX") return decode_type_t::COOLIX;
+  if (upper == "KELON168") return decode_type_t::KELON168;
+  if (upper == "KELON") return decode_type_t::KELON;
+  if (upper == "MIDEA" || upper == "AKARI_AC" || upper == "SANKEN_AC") return decode_type_t::MIDEA;
+  if (upper == "DAIKIN") return decode_type_t::DAIKIN;
+  if (upper == "PANASONIC_AC") return decode_type_t::PANASONIC_AC;
+  if (upper == "LG") return decode_type_t::LG;
+  if (upper == "LG2") return decode_type_t::LG2;
+  if (upper == "SAMSUNG_AC") return decode_type_t::SAMSUNG_AC;
+  if (upper == "SHARP_AC" || upper == "SHARP_AC_STD") return decode_type_t::SHARP_AC;
+  if (upper == "GREE" || upper == "POLYTRON_AC" || upper == "CHANGHONG_AC" ||
+      upper == "DENPOO_AC" || upper == "YORK_AC") return decode_type_t::GREE;
+  if (upper == "TCL112AC") return decode_type_t::TCL112AC;
+  if (upper == "HAIER_AC" || upper == "AQUA_HAIER_AC") return decode_type_t::HAIER_AC;
+  if (upper == "HAIER_AC_YRW02") return decode_type_t::HAIER_AC_YRW02;
+  if (upper == "MITSUBISHI_AC") return decode_type_t::MITSUBISHI_AC;
+  if (upper == "TOSHIBA_AC") return decode_type_t::TOSHIBA_AC;
+  if (upper == "ELECTRA_AC" || upper == "AUX_AC" || upper == "ELECTROLUX_AC") return decode_type_t::ELECTRA_AC;
+  if (upper == "KELVINATOR" || upper == "HISENSE_AC") return decode_type_t::KELVINATOR;
+  if (upper == "HITACHI_AC") return decode_type_t::HITACHI_AC;
+  if (upper == "FUJITSU_AC") return decode_type_t::FUJITSU_AC;
+  if (upper == "CARRIER_AC64") return decode_type_t::CARRIER_AC64;
+
+  decode_type_t detected = strToDecodeType(upper.c_str());
+  if (detected != decode_type_t::UNKNOWN) {
+    return detected;
   }
+  return acProtocol;
 }
 
-void pushTelemetryPoint(float temp, int hum) {
-  TelemetryPoint pt;
-  getWibTimeLabel(pt.timeLabel, sizeof(pt.timeLabel));
-  pt.temp = roundf(temp * 10.0f) / 10.0f;
-  pt.hum  = hum;
-
-  if (historyCount < MAX_HISTORY) {
-    telemetryHistory[historyCount++] = pt;
-  } else {
-    for (int i = 1; i < MAX_HISTORY; i++) {
-      telemetryHistory[i - 1] = telemetryHistory[i];
-    }
-    telemetryHistory[MAX_HISTORY - 1] = pt;
-  }
+stdAc::opmode_t mapAcMode(const String& mode) {
+  if (mode == "cool") return stdAc::opmode_t::kCool;
+  if (mode == "heat") return stdAc::opmode_t::kHeat;
+  if (mode == "dry")  return stdAc::opmode_t::kDry;
+  if (mode == "fan")  return stdAc::opmode_t::kFan;
+  return stdAc::opmode_t::kAuto;
 }
 
-// ======================= 5. PEMETAAN 24 MEREK AC ============================
-decode_type_t resolveAcProtocol(const char* protoStr) {
-  // Pemetaan alias merek lokal ke protokol standar IRremoteESP8266
-  if (strcmp(protoStr, "POLYTRON_AC") == 0 || strcmp(protoStr, "CHANGHONG_AC") == 0 ||
-      strcmp(protoStr, "DENPOO_AC") == 0   || strcmp(protoStr, "YORK_AC") == 0) {
-    return decode_type_t::GREE;
-  }
-  if (strcmp(protoStr, "AQUA_HAIER_AC") == 0) {
-    return decode_type_t::HAIER_AC;
-  }
-  if (strcmp(protoStr, "AUX_AC") == 0 || strcmp(protoStr, "ELECTROLUX_AC") == 0) {
-    return decode_type_t::ELECTRA_AC;
-  }
-  if (strcmp(protoStr, "AKARI_AC") == 0 || strcmp(protoStr, "SANKEN_AC") == 0) {
-    return decode_type_t::MIDEA;
-  }
-  if (strcmp(protoStr, "HISENSE_AC") == 0) {
-    return decode_type_t::KELVINATOR;
-  }
-  if (strcmp(protoStr, "SHARP_AC_STD") == 0) {
-    return decode_type_t::SHARP_AC;
-  }
-
-  decode_type_t matched = strToDecodeType(protoStr);
-  if (matched != decode_type_t::UNKNOWN) {
-    return matched;
-  }
-  return decode_type_t::DAIKIN;
+stdAc::fanspeed_t mapAcFan(const String& fan) {
+  if (fan == "low" || fan == "min")  return stdAc::fanspeed_t::kLow;
+  if (fan == "med" || fan == "medium") return stdAc::fanspeed_t::kMedium;
+  if (fan == "high" || fan == "max") return stdAc::fanspeed_t::kHigh;
+  return stdAc::fanspeed_t::kAuto;
 }
 
-// ======================= 6. EKSEKUSI PANCARAN IR 38kHz (D2) =================
-void executeFullStateIR(
-  const char* protocolStr,
-  bool power,
-  float temp,
-  const char* mode,
-  const char* fan,
-  bool swing
-) {
-  // Nonaktifkan sementara IR RX (D6) agar sinyal dari D2 tidak memantul masuk kembali
-  irrecv.disableIRIn();
+void sendACCommand(bool power, uint8_t temp, const String& mode, const String& fan, bool swing) {
+  irrecv.disableIRIn(); // Matikan receiver D6 sementara saat D2 memancarkan IR
 
-  ac.next.protocol = resolveAcProtocol(protocolStr);
+  ac.next.protocol = acProtocol;
   ac.next.model    = 1;
   ac.next.power    = power;
-  ac.next.degrees  = constrain(temp, 16, 30);
   ac.next.celsius  = true;
+  ac.next.degrees  = constrain(temp, 16, 30);
+  ac.next.mode     = mapAcMode(mode);
+  ac.next.fanspeed = mapAcFan(fan);
+  ac.next.swingv   = swing ? stdAc::swingv_t::kAuto : stdAc::swingv_t::kOff;
+  ac.next.swingh   = swing ? stdAc::swingh_t::kAuto : stdAc::swingh_t::kOff;
+  ac.next.light    = true;
+  ac.next.beep     = true;
+  ac.next.econo    = false;
+  ac.next.turbo    = false;
+  ac.next.quiet    = false;
+  ac.next.clean    = false;
+  ac.next.sleep    = -1;
 
-  if (strcmp(mode, "cool") == 0)      ac.next.mode = stdAc::opmode_t::kCool;
-  else if (strcmp(mode, "dry") == 0)  ac.next.mode = stdAc::opmode_t::kDry;
-  else if (strcmp(mode, "fan") == 0)  ac.next.mode = stdAc::opmode_t::kFan;
-  else                                ac.next.mode = stdAc::opmode_t::kAuto;
+  Serial.println("\\n>>> [IR TX - D2] MEMANCARKAN SINYAL IR KE AC <<<");
+  Serial.printf("    Protokol : %s\\n", typeToString(acProtocol).c_str());
+  Serial.printf("    Power    : %s | Suhu: %d C | Mode: %s | Fan: %s | Swing: %s\\n",
+                power ? "ON" : "OFF", ac.next.degrees, mode.c_str(), fan.c_str(),
+                swing ? "ON" : "OFF");
 
-  if (strcmp(fan, "low") == 0)        ac.next.fanspeed = stdAc::fanspeed_t::kLow;
-  else if (strcmp(fan, "med") == 0)   ac.next.fanspeed = stdAc::fanspeed_t::kMedium;
-  else if (strcmp(fan, "high") == 0)  ac.next.fanspeed = stdAc::fanspeed_t::kHigh;
-  else                                ac.next.fanspeed = stdAc::fanspeed_t::kAuto;
-
-  ac.next.swingv = swing ? stdAc::swingv_t::kAuto : stdAc::swingv_t::kOff;
-  ac.next.swingh = swing ? stdAc::swingh_t::kAuto : stdAc::swingh_t::kOff;
-  ac.next.beep   = true;
-
-  Serial.printf("[IR TX - D2] Mengirim %s | Power:%s | %.0fC | Mode:%s | Fan:%s\\n",
-                protocolStr, power ? "ON" : "OFF", temp, mode, fan);
-
+  // Kirim 2x dengan jeda 120ms agar sensor AC menerima sinyal dengan pasti
   ac.sendAc();
-  kedipLED(1, 80); // Indikator 1x kedip bahwa pulsa IR berhasil dipancarkan
-  delay(60);
+  delay(120);
+  ac.sendAc();
 
-  // Aktifkan kembali IR RX (D6)
-  irrecv.enableIRIn();
+  blinkLED(2, 60);
+  delay(80);
+  irrecv.enableIRIn(); // Aktifkan kembali receiver D6
 }
 
-// ======================= 7. HELPER HTTP SUPABASE ============================
-void attachSupabaseHeaders(HTTPClient& https, bool preferMinimal) {
-  https.addHeader("apikey", SUPABASE_KEY);
-  https.addHeader("Content-Type", "application/json");
-  if (preferMinimal) {
-    https.addHeader("Prefer", "return=minimal");
-  }
-}
-
-// 7A. Registrasi otomatis node ESP8266 saat pertama kali online
-void registerNodeIfNeeded() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  HTTPClient https;
-  https.setTimeout(8000);
-  String checkUrl = String(SUPABASE_URL) + "/esp32_nodes?id=eq." + String(NODE_ID) + "&select=id";
-
-  bool exists = false;
-  if (https.begin(secureClient, checkUrl)) {
-    https.addHeader("apikey", SUPABASE_KEY);
-    int code = https.GET();
-    if (code == HTTP_CODE_OK) {
-      String res = https.getString();
-      exists = (res.indexOf(NODE_ID) >= 0);
+// Fungsi memancarkan ulang (Replay) sinyal RAW hasil scan remote
+void sendRawFromString(const String& rawCsv) {
+  if (rawCsv.length() == 0) {
+    if (lastCapturedRawLen > 0) {
+      Serial.printf("\\n>>> [IR REPLAY - D2] Memancarkan ulang sinyal RAW dari RAM (%d titik)...\\n", lastCapturedRawLen);
+      irrecv.disableIRIn();
+      irsend.sendRaw(lastCapturedRaw, lastCapturedRawLen, 38);
+      delay(120);
+      irsend.sendRaw(lastCapturedRaw, lastCapturedRawLen, 38);
+      blinkLED(2, 60);
+      delay(80);
+      irrecv.enableIRIn();
     } else {
-      Serial.printf("[SUPABASE] Cek node gagal (HTTP %d)\\n", code);
+      Serial.println("[IR REPLAY] Belum ada data RAW yang tersimpan.");
     }
-    https.end();
+    return;
   }
 
-  float t = dht.readTemperature();
-  float h = dht.readHumidity();
-  bool dhtValid = (!isnan(t) && !isnan(h) && t > 0 && h > 0);
-  float initTemp = dhtValid ? roundf(t * 10.0f) / 10.0f : 25.0f;
-  int initHum    = dhtValid ? (int)round(h) : 60;
+  uint16_t rawArray[512];
+  uint16_t count = 0;
+  int startIdx = 0;
+  int commaIdx = rawCsv.indexOf(',');
 
-  if (dhtValid) {
-    pushTelemetryPoint(initTemp, initHum);
+  while (commaIdx != -1 && count < 512) {
+    int val = rawCsv.substring(startIdx, commaIdx).toInt();
+    if (val > 0) rawArray[count++] = (uint16_t)val;
+    startIdx = commaIdx + 1;
+    commaIdx = rawCsv.indexOf(',', startIdx);
+  }
+  if (startIdx < (int)rawCsv.length() && count < 512) {
+    int val = rawCsv.substring(startIdx).toInt();
+    if (val > 0) rawArray[count++] = (uint16_t)val;
   }
 
-  if (!exists) {
-    HTTPClient postHttp;
-    postHttp.setTimeout(8000);
-    String insertUrl = String(SUPABASE_URL) + "/esp32_nodes";
-    if (postHttp.begin(secureClient, insertUrl)) {
-      attachSupabaseHeaders(postHttp, true);
-
-      JsonDocument doc;
-      doc["id"]               = NODE_ID;
-      doc["user_id"]          = "user-demo-1";
-      doc["name"]             = NODE_NAME;
-      doc["room_label"]       = "Ruangan Utama";
-      doc["mac_address"]      = WiFi.macAddress();
-      doc["ip_address"]       = WiFi.localIP().toString();
-      doc["firmware_version"] = FIRMWARE_VER;
-      doc["device_token"]     = DEVICE_TOKEN;
-      doc["token_hash"]       = DEVICE_TOKEN;
-      doc["last_seen"]        = "now";
-      doc["temperature"]      = initTemp;
-      doc["humidity"]         = initHum;
-      JsonArray hist          = doc["telemetry_history"].to<JsonArray>();
-      for (int i = 0; i < historyCount; i++) {
-        JsonObject item = hist.add<JsonObject>();
-        item["time"] = telemetryHistory[i].timeLabel;
-        item["temp"] = telemetryHistory[i].temp;
-        item["hum"]  = telemetryHistory[i].hum;
-      }
-
-      String body;
-      serializeJson(doc, body);
-      int code = postHttp.POST(body);
-      Serial.printf("[SUPABASE] Node '%s' didaftarkan otomatis (HTTP %d)\\n", NODE_ID, code);
-      postHttp.end();
-    }
-  } else {
-    Serial.printf("[SUPABASE] Node '%s' sudah terdaftar, lanjut sinkronisasi live.\\n", NODE_ID);
+  if (count > 0) {
+    Serial.printf("\\n>>> [IR REPLAY - D2] Memancarkan sinyal RAW dari Supabase (%d titik, 38kHz)...\\n", count);
+    irrecv.disableIRIn();
+    irsend.sendRaw(rawArray, count, 38);
+    delay(120);
+    irsend.sendRaw(rawArray, count, 38);
+    blinkLED(2, 60);
+    delay(80);
+    irrecv.enableIRIn();
   }
 }
 
-// 7B. Kirim telemetri DHT22 (D7) & status heartbeat tiap 30 detik
-void sendTelemetryToSupabase() {
-  if (WiFi.status() != WL_CONNECTED) return;
+// Simpan titik pulsa RAW ke RAM untuk fitur Replay langsung tanpa membebani Heap/HTTPS
+void captureRawToRam(const decode_results* res) {
+  uint16_t maxLen = res->rawlen;
+  if (maxLen > 512) maxLen = 512;
 
-  float t = dht.readTemperature();
-  float h = dht.readHumidity();
-  bool dhtValid = (!isnan(t) && !isnan(h) && t > 0 && h > 0);
-
-  JsonDocument doc;
-  doc["ip_address"]       = WiFi.localIP().toString();
-  doc["mac_address"]      = WiFi.macAddress();
-  doc["firmware_version"] = FIRMWARE_VER;
-  doc["last_seen"]        = "now";
-
-  if (dhtValid) {
-    float roundedTemp = roundf(t * 10.0f) / 10.0f;
-    int roundedHum    = (int)round(h);
-    pushTelemetryPoint(roundedTemp, roundedHum);
-
-    doc["temperature"] = roundedTemp;
-    doc["humidity"]    = roundedHum;
-
-    JsonArray hist = doc["telemetry_history"].to<JsonArray>();
-    for (int i = 0; i < historyCount; i++) {
-      JsonObject item = hist.add<JsonObject>();
-      item["time"] = telemetryHistory[i].timeLabel;
-      item["temp"] = telemetryHistory[i].temp;
-      item["hum"]  = telemetryHistory[i].hum;
-    }
-
-    Serial.printf("[DHT22 - D7] Suhu: %.1f C | Kelembapan: %d %%\\n", roundedTemp, roundedHum);
-  } else {
-    Serial.println("[DHT22 - D7] Peringatan: Gagal membaca DHT22, hanya kirim heartbeat.");
-  }
-
-  HTTPClient https;
-  https.setTimeout(8000);
-  String url = String(SUPABASE_URL) + "/esp32_nodes?id=eq." + String(NODE_ID);
-
-  if (https.begin(secureClient, url)) {
-    attachSupabaseHeaders(https, true);
-    String body;
-    serializeJson(doc, body);
-    int code = https.PATCH(body);
-    Serial.printf("[SUPABASE] Telemetri terkirim (HTTP %d)\\n", code);
-    https.end();
+  lastCapturedRawLen = 0;
+  for (uint16_t i = 1; i < maxLen; i++) {
+    uint32_t usecs = res->rawbuf[i] * kRawTick;
+    if (usecs > 65535) usecs = 65535;
+    lastCapturedRaw[lastCapturedRawLen++] = (uint16_t)usecs;
   }
 }
 
-// 7C. Tandai perintah di device_commands sebagai 'executed'
-void ackCommandInSupabase(const char* cmdId, unsigned long latencyMs) {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  HTTPClient https;
-  https.setTimeout(8000);
-  String url = String(SUPABASE_URL) + "/device_commands?id=eq." + String(cmdId);
-
-  if (https.begin(secureClient, url)) {
-    attachSupabaseHeaders(https, true);
-    JsonDocument doc;
-    doc["status"]      = "executed";
-    doc["latency_ms"]  = (int)latencyMs;
-    doc["executed_at"] = "now";
-
-    String body;
-    serializeJson(doc, body);
-    int code = https.PATCH(body);
-    Serial.printf("[ACK] Perintah %s -> executed (%lu ms, HTTP %d)\\n", cmdId, latencyMs, code);
-    https.end();
-  }
-}
-
-// 7D. Polling antrean perintah AC dari dashboard web tiap 2 detik
-void pollAndExecuteCommands() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  HTTPClient https;
-  https.setTimeout(8000);
-  String url = String(SUPABASE_URL) +
-               "/device_commands?esp32_id=eq." + String(NODE_ID) +
-               "&status=eq.pending&order=created_at.asc&limit=5";
-
-  if (https.begin(secureClient, url)) {
-    https.addHeader("apikey", SUPABASE_KEY);
-    unsigned long tStart = millis();
-    int code = https.GET();
-
-    if (code == HTTP_CODE_OK) {
-      String payload = https.getString();
-      https.end();
-
-      if (payload.length() > 4 && payload != "[]") {
-        JsonDocument resDoc;
-        if (deserializeJson(resDoc, payload) == DeserializationError::Ok) {
-          JsonArray pending = resDoc.as<JsonArray>();
-          for (JsonObject cmd : pending) {
-            const char* cmdId = cmd["id"] | "";
-            JsonObject p      = cmd["payload"];
-            executeFullStateIR(
-              p["protocol"] | "DAIKIN",
-              p["power"]    | true,
-              p["temp"]     | 24.0,
-              p["mode"]     | "cool",
-              p["fan"]      | "auto",
-              p["swing"]    | true
-            );
-            unsigned long elapsed = millis() - tStart;
-            if (strlen(cmdId) > 0) {
-              ackCommandInSupabase(cmdId, elapsed);
-            }
-          }
-        }
-      }
-      return;
-    }
-    https.end();
-  }
-}
-
-// 7E. Kirim hasil tangkapan IR Scanner (VS1838B D6) ke Supabase
-void sendScannedIrToSupabase(const String& protoName, uint16_t bits, const String& hexFrame) {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  HTTPClient https;
-  https.setTimeout(8000);
-  String url = String(SUPABASE_URL) + "/ir_scanner_events";
-
-  if (https.begin(secureClient, url)) {
-    attachSupabaseHeaders(https, true);
-
-    JsonDocument doc;
-    doc["esp32_id"]   = NODE_ID;
-    doc["protocol"]   = protoName;
-    doc["bits"]       = bits;
-    doc["sample_hex"] = hexFrame;
-
-    String body;
-    serializeJson(doc, body);
-    int code = https.POST(body);
-    Serial.printf("[SCANNER - D6] Protokol %s (%d-bit) tersimpan di Supabase (HTTP %d)\\n",
-                  protoName.c_str(), bits, code);
-    https.end();
-  }
-}
-
-// ======================= 8. KONEKSI WIFI ====================================
-void connectWiFi() {
+// ======================= 8. KONEKSI MULTI-WIFI ==============================
+void setupMultiWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.persistent(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-  Serial.printf("Menghubungkan ke Wi-Fi '%s'", WIFI_SSID);
-  int tries = 0;
-  while (WiFi.status() != WL_CONNECTED && tries < 40) {
-    digitalWrite(LED_BOARD, LOW);
-    delay(250);
-    digitalWrite(LED_BOARD, HIGH);
-    delay(250);
-    Serial.print(".");
-    tries++;
+  Serial.println("\\n[WiFi] Mendaftarkan daftar jaringan WiFi:");
+  for (int i = 0; i < WIFI_COUNT; i++) {
+    wifiMulti.addAP(wifiList[i].ssid, wifiList[i].password);
+    Serial.printf("  %d. %s\\n", i + 1, wifiList[i].ssid);
   }
 
+  Serial.print("[WiFi] Mencari & menghubungkan ke sinyal terkuat");
+  int attempts = 0;
+  while (wifiMulti.run() != WL_CONNECTED && attempts < 25) {
+    delay(500);
+    Serial.print(".");
+    digitalWrite(LED_MERAH_PIN, !digitalRead(LED_MERAH_PIN));
+    attempts++;
+  }
+  digitalWrite(LED_MERAH_PIN, LOW);
+
   if (WiFi.status() == WL_CONNECTED) {
-    kedipLED(3, 100); // 3x kedip cepat tanda Wi-Fi terhubung
-    Serial.println("\\nWi-Fi Terhubung! IP: " + WiFi.localIP().toString());
-    Serial.println("MAC Address: " + WiFi.macAddress());
+    Serial.println("\\n[WiFi] TERHUBUNG!");
+    Serial.printf("       SSID       : %s\\n", WiFi.SSID().c_str());
+    Serial.printf("       IP Address : %s\\n", WiFi.localIP().toString().c_str());
+    Serial.printf("       RSSI       : %d dBm\\n", WiFi.RSSI());
+    blinkLED(3, 100);
   } else {
-    Serial.println("\\n[WIFI] Gagal konek sementara, akan mencoba ulang otomatis...");
+    Serial.println("\\n[WiFi] Belum terhubung, akan dicoba ulang otomatis di loop().");
   }
 }
 
-// ======================= 9. SETUP & LOOP UTAMA ==============================
+void ensureWiFiConnected() {
+  if (wifiMulti.run() != WL_CONNECTED) {
+    Serial.println("[WiFi] Koneksi terputus! Mencari jaringan WiFi yang tersedia...");
+  }
+}
+
+// ======================= 9. HELPER REQUEST HTTPS SUPABASE ===================
+int supabaseRequest(const String& method, const String& endpoint, const String& payload, String* responseOut = nullptr, const String& preferHeader = "return=minimal") {
+  if (WiFi.status() != WL_CONNECTED) return -1;
+
+  // Matikan sementara interrupt timer IR (50us) selama enkripsi TLS BearSSL agar tidak timeout (-11)
+  irrecv.disableIRIn();
+
+  int httpCode = -1;
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    std::unique_ptr<BearSSL::WiFiClientSecure> client(new BearSSL::WiFiClientSecure);
+    client->setInsecure();
+    client->setBufferSizes(2048, 1024);
+
+    HTTPClient https;
+    https.setTimeout(10000);
+    https.setReuse(false);
+
+    String url = String(SUPABASE_URL) + endpoint;
+    if (!https.begin(*client, url)) {
+      httpCode = -2;
+    } else {
+      https.addHeader("apikey", SUPABASE_KEY);
+      https.addHeader("Authorization", String("Bearer ") + SUPABASE_KEY);
+      https.addHeader("Content-Type", "application/json");
+      if (preferHeader.length() > 0) {
+        https.addHeader("Prefer", preferHeader);
+      }
+
+      if (method == "GET") {
+        httpCode = https.GET();
+      } else if (method == "POST") {
+        httpCode = https.POST(payload);
+      } else if (method == "PATCH") {
+        httpCode = https.PATCH(payload);
+      }
+
+      if (responseOut != nullptr && httpCode > 0) {
+        *responseOut = https.getString();
+      }
+      https.end();
+    }
+
+    if (httpCode > 0) break; // Berhasil dapat response HTTP
+    delay(250);
+  }
+
+  irrecv.enableIRIn();
+  return httpCode;
+}
+
+// ======================= 10. REGISTRASI & HEARTBEAT NODE ====================
+void upsertDeviceNode() {
+  JsonDocument doc;
+  doc["node_id"]          = NODE_ID;
+  doc["name"]             = NODE_NAME;
+  doc["device_token"]     = DEVICE_TOKEN;
+  doc["firmware_version"] = FIRMWARE_VER;
+  doc["ip_address"]       = WiFi.localIP().toString();
+  doc["wifi_ssid"]        = WiFi.SSID();
+  doc["status"]           = "online";
+  doc["last_seen"]        = "now()";
+
+  String jsonStr;
+  serializeJson(doc, jsonStr);
+
+  int code = supabaseRequest(
+    "POST",
+    "/device_nodes?on_conflict=node_id",
+    jsonStr,
+    nullptr,
+    "resolution=merge-duplicates,return=minimal"
+  );
+
+  Serial.printf("[Supabase] Heartbeat Node (%s) -> HTTP %d\\n", WiFi.SSID().c_str(), code);
+}
+
+// ======================= 11. KIRIM TELEMETRI DHT22 & PZEM-004T ==============
+void sendTelemetry() {
+  float temp = dht.readTemperature();
+  float hum  = dht.readHumidity();
+
+  bool dhtValid = (!isnan(temp) && !isnan(hum));
+  if (!dhtValid) {
+    Serial.println("[DHT22 - D7] Peringatan: Gagal membaca sensor DHT22!");
+  }
+
+  float voltage   = pzem.voltage();
+  float current   = pzem.current();
+  float power     = pzem.power();
+  float energy    = pzem.energy();
+  float frequency = pzem.frequency();
+  float pf        = pzem.pf();
+
+  bool pzemValid = !isnan(voltage);
+  if (!pzemValid) {
+    Serial.println("[PZEM-004T] Peringatan: Listrik AC 220V belum terdeteksi / kabel RX-TX terbalik.");
+  }
+
+  JsonDocument doc;
+  doc["node_id"]     = NODE_ID;
+  doc["rssi"]        = WiFi.RSSI();
+  doc["ac_power"]    = acPower;
+  doc["ac_temp"]     = acTemp;
+  doc["ac_mode"]     = acMode;
+  doc["ac_fan"]      = acFan;
+  doc["ac_protocol"] = typeToString(acProtocol);
+
+  if (dhtValid) {
+    doc["temperature"] = serialized(String(temp, 1));
+    doc["humidity"]    = serialized(String(hum, 1));
+  } else {
+    doc["temperature"] = nullptr;
+    doc["humidity"]    = nullptr;
+  }
+
+  if (pzemValid) {
+    doc["voltage"]      = serialized(String(voltage, 1));
+    doc["current"]      = serialized(String(current, 3));
+    doc["power"]        = serialized(String(power, 1));
+    doc["energy"]       = serialized(String(energy, 3));
+    doc["frequency"]    = serialized(String(frequency, 1));
+    doc["power_factor"] = serialized(String(pf, 2));
+  } else {
+    doc["voltage"]      = nullptr;
+    doc["current"]      = nullptr;
+    doc["power"]        = nullptr;
+    doc["energy"]       = nullptr;
+    doc["frequency"]    = nullptr;
+    doc["power_factor"] = nullptr;
+  }
+
+  String jsonStr;
+  serializeJson(doc, jsonStr);
+
+  Serial.println("\\n--- [TELEMETRI SENSOR] ---");
+  if (dhtValid) {
+    Serial.printf("DHT22 (D7) : Suhu = %.1f C | Kelembapan = %.1f %%\\n", temp, hum);
+  }
+  if (pzemValid) {
+    Serial.printf("PZEM-004T  : %.1f V | %.3f A | %.1f W | %.3f kWh | %.1f Hz | PF: %.2f\\n",
+                  voltage, current, power, energy, frequency, pf);
+  }
+
+  int code = supabaseRequest("POST", "/telemetry_logs", jsonStr);
+  Serial.printf("[Supabase] Kirim Telemetry -> HTTP %d\\n", code);
+  if (!learningMode) {
+    blinkLED(1, 40);
+  }
+}
+
+// ======================= 12. POLLING PERINTAH DARI DASHBOARD ================
+void pollPendingCommands() {
+  String response;
+  String endpoint = String("/device_commands?or=(node_id.eq.") + NODE_ID +
+                    String(",esp32_id.eq.") + NODE_ID +
+                    String(")&status=eq.pending&order=created_at.asc&limit=5");
+
+  int code = supabaseRequest("GET", endpoint, "", &response, "");
+  if (code != 200 || response.length() <= 2) return;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, response);
+  if (err) return;
+
+  JsonArray arr = doc.as<JsonArray>();
+  for (JsonObject cmdObj : arr) {
+    String cmdId   = cmdObj["id"].as<String>();
+    String cmdType = cmdObj["command"] | "set_ac";
+    JsonObject payload = cmdObj["payload"];
+
+    Serial.printf("\\n[Command] Menerima perintah ID: %s | Tipe: %s\\n", cmdId.c_str(), cmdType.c_str());
+
+    if (cmdType == "learn_ir") {
+      learningMode  = true;
+      scanStartTime = millis();
+      irrecv.resume();
+      digitalWrite(LED_MERAH_PIN, HIGH); // LED Merah menyala selama mode scan aktif
+      Serial.println("\\n=======================================================");
+      Serial.println("   [SCANNER AKTIF] MODE PEMINDAIAN REMOTE AC (30 DETIK)");
+      Serial.println("   Arahkan remote AC ke sensor IR D6 lalu tekan tombol!");
+      Serial.println("=======================================================");
+    }
+    else if (cmdType == "stop_learn_ir") {
+      learningMode = false;
+      digitalWrite(LED_MERAH_PIN, LOW);
+      Serial.println("[SCANNER] Mode pemindaian remote dihentikan.");
+    }
+    else if (cmdType == "replay_ir") {
+      String rawData = "";
+      if (!payload.isNull() && payload["raw_data"].is<const char*>()) {
+        rawData = payload["raw_data"].as<String>();
+      }
+      sendRawFromString(rawData);
+    }
+    else if (cmdType == "reset_energy") {
+      pzem.resetEnergy();
+      Serial.println("[PZEM-004T] Counter energi (kWh) berhasil di-reset ke 0!");
+      blinkLED(3, 60);
+    }
+    else if (cmdType == "test_ir") {
+      Serial.printf("[Test IR] Mengirim sinyal tes AC (%s) 24C COOL...\\n", typeToString(acProtocol).c_str());
+      sendACCommand(true, 24, "cool", "auto", false);
+    }
+    else if (cmdType == "set_ac" || !payload.isNull()) {
+      if (payload["protocol"].is<const char*>()) {
+        String reqProto = payload["protocol"].as<String>();
+        acProtocol = resolveProtocolFromName(reqProto);
+      }
+
+      if (cmdType == "set_ac" || payload["power"].is<bool>()) {
+        if (payload["power"].is<bool>())          acPower = payload["power"].as<bool>();
+        if (payload["temp"].is<int>())            acTemp  = constrain(payload["temp"].as<int>(), 16, 30);
+        if (payload["mode"].is<const char*>())    acMode  = payload["mode"].as<String>();
+        if (payload["fan"].is<const char*>())     acFan   = payload["fan"].as<String>();
+        if (payload["swing"].is<bool>())          acSwing = payload["swing"].as<bool>();
+
+        sendACCommand(acPower, acTemp, acMode, acFan, acSwing);
+      }
+    }
+
+    // Update status perintah menjadi 'executed' di Supabase
+    JsonDocument ackDoc;
+    ackDoc["status"]      = "executed";
+    ackDoc["executed_at"] = "now()";
+    String ackJson;
+    serializeJson(ackDoc, ackJson);
+
+    String patchEndpoint = String("/device_commands?id=eq.") + cmdId;
+    int ackCode = supabaseRequest("PATCH", patchEndpoint, ackJson);
+    Serial.printf("[Supabase] Konfirmasi Perintah (%s) -> HTTP %d\\n", cmdId.c_str(), ackCode);
+  }
+}
+
+// ======================= 13. PEMINDAI REMOTE AC (IR RECEIVER D6) ============
+void checkIRLearning() {
+  // Matikan mode scan otomatis jika sudah lewat 30 detik tanpa sinyal
+  if (learningMode && (millis() - scanStartTime >= SCAN_TIMEOUT_MS)) {
+    learningMode = false;
+    digitalWrite(LED_MERAH_PIN, LOW);
+    Serial.println("\\n[SCANNER] Waktu scan remote (30 detik) habis.");
+  }
+
+  if (!irrecv.decode(&results)) return;
+
+  // Abaikan noise pendek (< 8 titik pulsa)
+  if (results.rawlen < 8) {
+    irrecv.resume();
+    return;
+  }
+
+  String detectedProto = typeToString(results.decode_type);
+  String rawHex        = resultToHexidecimal(&results);
+  uint16_t bits        = results.bits;
+  captureRawToRam(&results);
+
+  Serial.println("\\n=======================================================");
+  Serial.println("   SINYAL REMOTE AC TERDETEKSI OLEH SENSOR D6 (GPIO 12)");
+  Serial.println("=======================================================");
+  Serial.printf("   Mode Scan : %s\\n", learningMode ? "AKTIF (Dari Dashboard)" : "STANDBY (Auto-Detect)");
+  Serial.printf("   Protokol  : %s\\n", detectedProto.c_str());
+  Serial.printf("   Ukuran    : %d bits (%d titik pulsa)\\n", bits, lastCapturedRawLen);
+  Serial.printf("   Kode HEX  : %s\\n", rawHex.c_str());
+  Serial.println("=======================================================");
+
+  // Jika protokol dikenali oleh library IRremoteESP8266, otomatis jadikan protokol aktif
+  if (results.decode_type != decode_type_t::UNKNOWN) {
+    acProtocol = results.decode_type;
+    Serial.printf("   -> Protokol AC aktif diperbarui ke: %s\\n", detectedProto.c_str());
+  }
+
+  // Selesaikan mode scan jika sedang aktif
+  if (learningMode) {
+    learningMode = false;
+    digitalWrite(LED_MERAH_PIN, LOW);
+  }
+  blinkLED(4, 45);
+
+  // Simpan hasil scan ke tabel ir_learned_codes (payload ringkas ~135 byte agar tidak HTTP -11)
+  if (WiFi.status() == WL_CONNECTED) {
+    JsonDocument doc;
+    doc["node_id"]  = NODE_ID;
+    doc["protocol"] = detectedProto;
+    doc["raw_hex"]  = rawHex;
+    doc["bits"]     = bits;
+
+    String jsonStr;
+    serializeJson(doc, jsonStr);
+
+    int code = supabaseRequest("POST", "/ir_learned_codes", jsonStr);
+    Serial.printf("[Supabase] Simpan hasil scan remote (%s) -> HTTP %d\\n", detectedProto.c_str(), code);
+    upsertDeviceNode();
+  }
+
+  irrecv.resume();
+}
+
+// ======================= 14. KONTROL CEPAT VIA SERIAL MONITOR ===============
+void checkSerialCommands() {
+  if (!Serial.available()) return;
+  String input = Serial.readStringUntil('\\n');
+  input.trim();
+  if (input.length() == 0) return;
+
+  if (input.equalsIgnoreCase("on")) {
+    acPower = true;
+    sendACCommand(acPower, acTemp, acMode, acFan, acSwing);
+  } else if (input.equalsIgnoreCase("off")) {
+    acPower = false;
+    sendACCommand(acPower, acTemp, acMode, acFan, acSwing);
+  } else if (input.equalsIgnoreCase("scan")) {
+    learningMode  = true;
+    scanStartTime = millis();
+    digitalWrite(LED_MERAH_PIN, HIGH);
+    Serial.println("[SCANNER] Mode scan remote aktif selama 30 detik. Tekan tombol remote AC!");
+  } else if (input.equalsIgnoreCase("replay")) {
+    sendRawFromString("");
+  } else if (input.startsWith("temp ")) {
+    int t = input.substring(5).toInt();
+    if (t >= 16 && t <= 30) {
+      acTemp  = t;
+      acPower = true;
+      sendACCommand(acPower, acTemp, acMode, acFan, acSwing);
+    }
+  } else if (input.startsWith("proto ")) {
+    String p = input.substring(6);
+    acProtocol = resolveProtocolFromName(p);
+    Serial.printf("[Protokol] Diubah manual ke: %s\\n", typeToString(acProtocol).c_str());
+  } else if (input.equalsIgnoreCase("status")) {
+    sendTelemetry();
+  }
+}
+
+// ======================= 15. SETUP & LOOP UTAMA =============================
 void setup() {
   Serial.begin(115200);
-  pinMode(LED_BOARD, OUTPUT);
-  digitalWrite(LED_BOARD, HIGH); // Pastikan LED mati di awal (Active LOW)
+  delay(500);
 
-  delay(1000);
-  Serial.println("\\n=======================================================");
-  Serial.println("   THERMOSYNC IOT — SMART AC CONTROLLER (ESP8266)");
+  Serial.println("\\n\\n=======================================================");
+  Serial.println("  ThermoSync IoT — Universal Smart AC Controller");
+  Serial.println("  Firmware : v3.1.3-esp8266-scanner");
   Serial.println("=======================================================");
-  Serial.println("Pinout Aktif:");
-  Serial.println(" - DHT22 (Suhu/Kelembapan) : D7 (GPIO 13)");
-  Serial.println(" - IR RX (VS1838B Scanner) : D6 (GPIO 12)");
-  Serial.println(" - IR TX (LED IR Utama)    : D2 (GPIO 4)");
-  Serial.println(" - LED Indikator Board     : D4 (GPIO 2 - Active LOW)");
-  Serial.printf(" - Node ID                 : %s\\n", NODE_ID);
-  Serial.println("=======================================================");
+
+  pinMode(LED_MERAH_PIN, OUTPUT);
+  digitalWrite(LED_MERAH_PIN, LOW);
 
   dht.begin();
+  irsend.begin();
   irrecv.enableIRIn();
 
-  // Buffer TLS optimal untuk ESP8266 agar HTTPS ke Supabase stabil & hemat RAM
-  secureClient.setInsecure();
-  secureClient.setBufferSizes(4096, 1024);
-
-  connectWiFi();
-
-  // Sinkronisasi jam NTP (WIB / UTC+7) untuk label grafik suhu
-  configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
+  setupMultiWiFi();
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov"); // WIB (UTC+7)
 
   if (WiFi.status() == WL_CONNECTED) {
-    delay(1500); // Beri jeda stabilisasi sensor DHT22
-    registerNodeIfNeeded();
-    sendTelemetryToSupabase();
+    upsertDeviceNode();
+    sendTelemetry();
   }
+
+  Serial.println("\\n[Sistem Siap] Perintah Serial Monitor (115200 baud):");
+  Serial.println("  - 'scan'           : Aktifkan mode scan remote AC (30 detik)");
+  Serial.println("  - 'replay'         : Pancarkan ulang sinyal remote yang baru di-scan");
+  Serial.println("  - 'on' / 'off'     : Nyalakan / Matikan AC");
+  Serial.println("  - 'temp 22'        : Ubah suhu AC ke 22C (16-30C)");
+  Serial.println("  - 'proto KELON168' : Ganti protokol AC (COOLIX / KELON168 / MIDEA / dll)");
+  Serial.println("  - 'status'         : Baca sensor DHT22 & PZEM sekarang");
 }
 
 void loop() {
+  ensureWiFiConnected();
+  checkIRLearning();
+  checkSerialCommands();
+
   unsigned long now = millis();
 
-  // 0. Jaga koneksi Wi-Fi tetap hidup
-  if (WiFi.status() != WL_CONNECTED && now - lastWifiCheckMs >= 10000) {
-    lastWifiCheckMs = now;
-    connectWiFi();
+  if (now - lastCommandTime >= COMMAND_INTERVAL) {
+    lastCommandTime = now;
+    pollPendingCommands();
   }
 
-  // 1. CEK IR RECEIVER (VS1838B pada D6 / GPIO 12) - Real-time
-  if (irrecv.decode(&results)) {
-    if (results.decode_type != decode_type_t::UNKNOWN &&
-        results.bits >= 16 &&
-        now - lastIrScanMs >= IR_SCAN_DEBOUNCE_MS) {
-      lastIrScanMs = now;
-      kedipLED(2, 60); // 2x kedip cepat tanda sinyal remote tertangkap
-      String protoName = typeToString(results.decode_type);
-      String hexFrame  = resultToHexidecimal(&results);
-
-      Serial.printf("[IR RX - D6] Terdeteksi: %s (%d-bit) | Frame: %s\\n",
-                    protoName.c_str(), results.bits, hexFrame.c_str());
-      sendScannedIrToSupabase(protoName, results.bits, hexFrame);
-    }
-    irrecv.resume();
+  if (now - lastTelemetryTime >= TELEMETRY_INTERVAL) {
+    lastTelemetryTime = now;
+    sendTelemetry();
   }
 
-  // 2. TELEMETRI DHT22 (D7 / GPIO 13) & HEARTBEAT tiap 30 detik
-  if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
-    lastTelemetryMs = now;
-    sendTelemetryToSupabase();
-  }
-
-  // 3. POLLING ANTREAN PERINTAH AC DARI SUPABASE tiap 2 detik
-  if (now - lastPollMs >= POLL_INTERVAL_MS) {
-    lastPollMs = now;
-    pollAndExecuteCommands();
+  if (now - lastHeartbeatTime >= HEARTBEAT_INTERVAL) {
+    lastHeartbeatTime = now;
+    upsertDeviceNode();
   }
 }`;
 }

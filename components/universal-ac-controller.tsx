@@ -35,6 +35,7 @@ import {
   getDynamicProtocolOption,
   MIN_AC_TEMP,
   MAX_AC_TEMP,
+  formatFriendlyDeviceName,
   type ACAppliance,
   type ESP32Node,
   type ACState,
@@ -153,11 +154,7 @@ export function UniversalACController({
     },
   }[mode];
 
-  const effectiveMinTemp =
-    activeAppliance.protocol.toUpperCase() === 'COOLIX' ||
-    activeAppliance.protocol.toUpperCase() === 'MIDEA'
-      ? 17
-      : MIN_AC_TEMP;
+  const effectiveMinTemp = MIN_AC_TEMP;
   const displayTemp = Math.max(effectiveMinTemp, Math.min(MAX_AC_TEMP, temp));
 
   const radius = 104;
@@ -416,7 +413,7 @@ export function UniversalACController({
 
           {showDuplicateTooltip && (
             <p className="text-xs text-amber-800/90 dark:text-amber-200/90 leading-relaxed pl-6">
-              Sensor penerima inframerah pada {parentHub?.name || 'Smart Hub ini'} tidak dapat membedakan remote fisik mana yang ditekan karena terdapat ≥ 2 unit AC dengan protokol identik ({activeAppliance.protocol}). Kontrol dari aplikasi tetap terisolasi secara presisi melalui {channelInfo.label}.
+              Sensor penerima pada {formatFriendlyDeviceName(parentHub?.name)} tidak dapat membedakan remote fisik mana yang ditekan karena terdapat ≥ 2 unit AC dengan tipe sinyal yang sama. Kontrol dari aplikasi tetap terpisah untuk setiap AC.
             </p>
           )}
         </div>
@@ -431,7 +428,7 @@ export function UniversalACController({
           <div className="flex items-center gap-2.5 min-w-0">
             <WifiOff className="w-4 h-4 text-rose-500 shrink-0" />
             <p className="text-xs font-semibold text-rose-700 dark:text-rose-300 truncate">
-              Proteksi Offline: {parentHub.name} tidak aktif ({lastSeenLabel}) — Tombol kontrol dikunci
+              Perangkat Terputus: {formatFriendlyDeviceName(parentHub.name)} tidak aktif ({lastSeenLabel}) — Tombol kontrol dikunci
             </p>
           </div>
           <button
@@ -786,14 +783,14 @@ export function UniversalACController({
               </motion.button>
             </div>
 
-            {/* Dynamic Merek & Protokol AC Selector (IRremoteESP8266) */}
+            {/* Dynamic Merek & Tipe Sinyal AC Selector */}
             {onApplyDynamicProtocol && (
               <div className="pt-2.5 border-t border-slate-100 dark:border-zinc-800 space-y-2">
                 <label
                   htmlFor="remote-dynamic-protocol"
                   className="block text-xs font-bold text-slate-700 dark:text-zinc-300"
                 >
-                  Merek &amp; Protokol AC (IRremoteESP8266)
+                  Merek &amp; Tipe Sinyal AC
                 </label>
                 <div className="flex items-center gap-2">
                   <select
@@ -847,7 +844,7 @@ export function UniversalACController({
                     }}
                     className="h-9 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-3 text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors"
                   >
-                    {isApplyingProto ? 'Mengirim...' : 'Terapkan Protokol'}
+                    {isApplyingProto ? 'Mengirim...' : 'Terapkan'}
                   </button>
                 </div>
               </div>

@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import {
   formatTimeHHMMSS,
+  formatFriendlyDeviceName,
+  formatFriendlyCommandSummary,
   type DeviceCommand,
   type CommandSource,
 } from '@/lib/iot-engine';
@@ -127,7 +129,7 @@ export function HistoryActivityView({
                     {cmd.source === 'Scanner' && (
                       <Scan className="w-3.5 h-3.5 text-amber-500" />
                     )}
-                    <span>{cmd.applianceName}</span>
+                    <span>{formatFriendlyDeviceName(cmd.applianceName)}</span>
                   </span>
                   <span className="font-mono tabular-nums text-slate-500">
                     {formatTimeHHMMSS(cmd.createdAt)}
@@ -135,13 +137,13 @@ export function HistoryActivityView({
                 </div>
 
                 <p className="text-xs font-mono text-slate-600 dark:text-zinc-300">
-                  {cmd.actionSummary}
+                  {formatFriendlyCommandSummary(cmd.actionSummary)}
                 </p>
 
                 <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100 dark:border-zinc-800">
-                  <span>{cmd.source} · {cmd.payload.protocol}</span>
+                  <span>{cmd.source}</span>
                   <span className="font-semibold text-emerald-600 dark:text-emerald-400 uppercase">
-                    {cmd.status} {cmd.latencyMs ? `(${cmd.latencyMs}ms)` : ''}
+                    {cmd.status === 'executed' ? 'Terkirim' : cmd.status === 'pending' ? 'Menunggu' : cmd.status}
                   </span>
                 </div>
               </div>
@@ -185,14 +187,14 @@ export function HistoryActivityView({
                     </td>
                     <td className="py-3 px-4">
                       <p className="font-semibold text-slate-900 dark:text-zinc-100">
-                        {cmd.applianceName}
+                        {formatFriendlyDeviceName(cmd.applianceName)}
                       </p>
                       <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                        {cmd.esp32Name}
+                        {formatFriendlyDeviceName(cmd.esp32Name)}
                       </p>
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-700 dark:text-zinc-300">
-                      {cmd.actionSummary}
+                      {formatFriendlyCommandSummary(cmd.actionSummary)}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
                       {cmd.status === 'executed' && (

@@ -104,6 +104,7 @@ export interface DbIrLearnedCodeRow {
   protocol: string;
   raw_hex?: string | null;
   bits?: number | null;
+  raw_data?: string | null;
   created_at: string;
 }
 
@@ -453,6 +454,8 @@ export type FirmwareCommandAction =
   | 'set_ac'
   | 'power'
   | 'learn_ir'
+  | 'stop_learn_ir'
+  | 'replay_ir'
   | 'test_ir'
   | 'reset_energy';
 
@@ -564,6 +567,7 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
       protocol: row.protocol || 'UNKNOWN',
       rawHex: row.raw_hex || '',
       bits: Number(row.bits ?? 0),
+      rawData: row.raw_data || undefined,
       createdAt: row.created_at,
     }));
 

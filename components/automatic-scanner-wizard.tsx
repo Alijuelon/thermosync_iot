@@ -1,47 +1,43 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import {
   Radio,
-  Zap,
   CheckCircle2,
   Power,
-  Volume2,
   AlertTriangle,
-  Search,
   Loader2,
-  Sliders,
   RefreshCw,
   Wifi,
   WifiOff,
+  Clock,
+  Send,
+  Minus,
+  Plus,
   Snowflake,
   Droplets,
   Fan,
   Sparkles,
+  Wind,
   ArrowUpDown,
-  Minus,
-  Plus,
-  Send,
-  Clock,
-  Code2,
-  Cpu,
+  Square,
+  Sliders,
 } from 'lucide-react';
 import {
-  AC_BRANDS,
-  DYNAMIC_IR_PROTOCOL_OPTIONS,
-  getDynamicProtocolOption,
   isEsp32Online,
-  getProtocolsByBrand,
   getIrChannelInfo,
   detectSamePinBrandCollision,
   matchCapturedProtocolToProfile,
   formatLastSeenLabel,
   formatTimeHHMMSS,
+  formatFriendlyDeviceName,
+  formatFriendlyCommandSummary,
+  MIN_AC_TEMP,
+  MAX_AC_TEMP,
   type ESP32Node,
   type ACAppliance,
   type DeviceCommand,
-  type IRProtocolProfile,
   type IrTxPin,
   type LearnedIrCode,
   type ACMode,
@@ -58,6 +54,8 @@ interface AutomaticScannerWizardProps {
   nowMs: number;
   onRefreshSync?: () => Promise<void>;
   onTriggerLearnIr?: (esp32Id: string) => Promise<void>;
+  onTriggerStopLearnIr?: (esp32Id: string) => Promise<void>;
+  onTriggerReplayIr?: (esp32Id: string, rawData?: string) => Promise<void>;
   onTriggerTestIrHardware?: (esp32Id: string) => Promise<void>;
   onSendTestIrSignal?: (params: {
     esp32Id: string;
@@ -87,10 +85,16 @@ interface AutomaticScannerWizardProps {
     protocolBits: number;
     irTxPin: IrTxPin;
     tierMethod: string;
+    initialState?: ACState;
   }) => void;
 }
 
-type MainScannerMethod = 'dynamic_protocol' | 'ir_remote' | 'smart_bruteforce';
+const ROOM_NAME_PRESETS = [
+  'AC Kamar Utama',
+  'AC Ruang Tamu',
+  'AC Ruang Kerja',
+  'AC Kamar Anak',
+];
 
 export function AutomaticScannerWizard({
   esp32Nodes,
@@ -101,7 +105,8 @@ export function AutomaticScannerWizard({
   nowMs,
   onRefreshSync,
   onTriggerLearnIr,
-  onTriggerTestIrHardware,
+  onTriggerStopLearnIr,
+  onTriggerReplayIr,
   onSendTestIrSignal,
   onApplyDynamicProtocol,
   onSaveScannedAppliance,
@@ -111,8 +116,6 @@ export function AutomaticScannerWizard({
     initialEsp32Id || onlineNodes[0]?.id || esp32Nodes[0]?.id || ''
   );
   const [selectedIrTxPin] = useState<IrTxPin>(23);
-  const [activeMethod, setActiveMethod] =
-    useState<MainScannerMethod>('dynamic_protocol');
 
   const activeNodeId =
     esp32Nodes.some((n) => n.id === selectedEsp32Id)
@@ -128,163 +131,155 @@ export function AutomaticScannerWizard({
   const hubAppliances = appliances.filter((a) => a.esp32Id === activeNodeId);
   const primaryAppliance = hubAppliances[0] || appliances[0] || null;
 
-  // Method 1: Dynamic Protocol Selector & Live AC Control State
-  const [dynamicProtocol, setDynamicProtocol] = useState<string>(
-    primaryAppliance?.protocol?.toUpperCase() || 'COOLIX'
-  );
-  const [dynPower, setDynPower] = useState<boolean>(
-    primaryAppliance?.state.power ?? true
-  );
-  const [dynTemp, setDynTemp] = useState<number>(
-    Math.min(30, Math.max(17, primaryAppliance?.state.temp ?? 24))
-  );
-  const [dynMode, setDynMode] = useState<ACMode>(
-    primaryAppliance?.state.mode ?? 'cool'
-  );
-  const [dynFan, setDynFan] = useState<FanSpeed>(
-    primaryAppliance?.state.fan ?? 'auto'
-  );
-  const [dynSwing, setDynSwing] = useState<boolean>(
-    primaryAppliance?.state.swing ?? false
-  );
-  const [showJsonPreview, setShowJsonPreview] = useState<boolean>(false);
-  const [dynamicFeedback, setDynamicFeedback] = useState<string>('');
-  const [isApplyingDynamic, setIsApplyingDynamic] = useState<boolean>(false);
-
-  // Method 2: IR Receiver D6 Learning State
-  const [isListeningIr, setIsListeningIr] = useState<boolean>(false);
-  const [isActivatingLearn, setIsActivatingLearn] = useState<boolean>(false);
-  const [isRefreshingCodes, setIsRefreshingCodes] = useState<boolean>(false);
-  const [learnFeedback, setLearnFeedback] = useState<string>('');
-
-  // Method 3: Smart Bruteforce / Brand Scanner State
-  const [selectedBrand, setSelectedBrand] = useState<string>('Midea (SKEM)');
-  const [brandSearchQuery, setBrandSearchQuery] = useState<string>('');
-  const [bruteforceIndex, setBruteforceIndex] = useState<number>(0);
-  const [lastFiredSignalText, setLastFiredSignalText] = useState<string>('');
-  const [isSendingTest, setIsSendingTest] = useState<boolean>(false);
-  const [isTriggeringTestIr, setIsTriggeringTestIr] = useState<boolean>(false);
-
-  // Save AC Modal State
-  const [detectedProfile, setDetectedProfile] =
-    useState<IRProtocolProfile | null>(null);
-  const [testPowerState, setTestPowerState] = useState<boolean>(true);
-  const [testTempState, setTestTempState] = useState<number>(24);
-  const [testFeedback, setTestFeedback] = useState<string>('');
-  const [applianceName, setApplianceName] = useState<string>('');
-  const [nameError, setNameError] = useState<string>('');
-
-  const selectedDynamicOpt = getDynamicProtocolOption(dynamicProtocol);
-
   const nodeLearnedCodes = learnedIrCodes.filter(
     (code) => !activeNodeId || code.nodeId === activeNodeId
   );
-  const latestNodeIrCapture = nodeLearnedCodes[0] || learnedIrCodes[0] || null;
+
+  // Remote Scan 30-second state
+  const [isListeningIr, setIsListeningIr] = useState<boolean>(false);
+  const [scanBaselineCodeId, setScanBaselineCodeId] = useState<string>(
+    nodeLearnedCodes[0]?.id || ''
+  );
+  const [scanSecondsLeft, setScanSecondsLeft] = useState<number>(0);
+  const [isActivatingLearn, setIsActivatingLearn] = useState<boolean>(false);
+  const [isStoppingLearn, setIsStoppingLearn] = useState<boolean>(false);
+  const [isRefreshingCodes, setIsRefreshingCodes] = useState<boolean>(false);
+  const [learnFeedback, setLearnFeedback] = useState<string>('');
+
+  // Selected / Detected Remote Signal State
+  const [selectedCodeId, setSelectedCodeId] = useState<string>('');
+
+  // Live AC Control State for the Detected Remote Signal
+  const [controlState, setControlState] = useState<ACState>({
+    power: true,
+    temp: 24,
+    mode: 'cool',
+    fan: 'auto',
+    swing: false,
+  });
+  const [isSendingSignal, setIsSendingSignal] = useState<boolean>(false);
+  const [isReplayingRaw, setIsReplayingRaw] = useState<boolean>(false);
+  const [isApplyingExisting, setIsApplyingExisting] = useState<boolean>(false);
+  const [controlFeedback, setControlFeedback] = useState<string>('');
+
+  // Save AC Form State
+  const [customApplianceName, setCustomApplianceName] = useState<string | null>(
+    null
+  );
+  const [nameError, setNameError] = useState<string>('');
+
+  const topNodeCode = nodeLearnedCodes[0] || learnedIrCodes[0] || null;
+  const hasNewCodeDuringScan =
+    isListeningIr &&
+    Boolean(topNodeCode && topNodeCode.id !== scanBaselineCodeId);
+  const effectiveIsListening = isListeningIr && !hasNewCodeDuringScan;
+
+  const activeCapture: LearnedIrCode | null = hasNewCodeDuringScan
+    ? topNodeCode
+    : (selectedCodeId
+        ? nodeLearnedCodes.find((c) => c.id === selectedCodeId)
+        : null) ||
+      topNodeCode ||
+      null;
+
+  const activeMatchedProfile = activeCapture
+    ? matchCapturedProtocolToProfile(
+        activeCapture.protocol,
+        activeCapture.bits,
+        activeCapture.rawHex
+      )
+    : null;
+
+  const applianceName =
+    customApplianceName !== null
+      ? customApplianceName
+      : activeMatchedProfile
+      ? `AC ${activeMatchedProfile.brand}`
+      : '';
+
+  const activePulseCount = activeCapture?.rawData
+    ? activeCapture.rawData.split(',').filter(Boolean).length
+    : 0;
+
+  // Auto-poll Supabase while on Scanner page (fast 2s during active scan, 3.5s in standby)
+  useEffect(() => {
+    const pollIntervalMs = effectiveIsListening ? 2000 : 3500;
+    const pollTimer = setInterval(() => {
+      if (onRefreshSync) {
+        void onRefreshSync();
+      }
+    }, pollIntervalMs);
+
+    if (!effectiveIsListening) {
+      return () => {
+        clearInterval(pollTimer);
+      };
+    }
+
+    const countdownTimer = setInterval(() => {
+      setScanSecondsLeft((prev) => {
+        if (prev <= 1) {
+          setIsListeningIr(false);
+          setLearnFeedback('Waktu scan 30 detik selesai.');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      clearInterval(countdownTimer);
+      clearInterval(pollTimer);
+    };
+  }, [effectiveIsListening, onRefreshSync]);
 
   const recentScannerCommands = commands
     .filter((c) => !activeNodeId || c.esp32Id === activeNodeId)
     .slice(0, 4);
 
-  const filteredBrands = AC_BRANDS.filter((b) =>
-    b.toLowerCase().includes(brandSearchQuery.trim().toLowerCase())
-  );
-
-  const brandCandidates = getProtocolsByBrand(selectedBrand);
-  const activeBruteforceProfile =
-    brandCandidates[bruteforceIndex] || brandCandidates[0];
-
-  const samePinCollision = detectedProfile
+  const samePinCollision = activeMatchedProfile
     ? detectSamePinBrandCollision(appliances, {
         esp32Id: activeNodeId,
-        brand: detectedProfile.brand,
-        protocol: detectedProfile.protocol,
+        brand: activeMatchedProfile.brand,
+        protocol: activeMatchedProfile.protocol,
         irTxPin: selectedIrTxPin,
       })
     : null;
 
-  const dynamicPayloadPreview = {
-    node_id: activeNodeId || 'esp8266-utama',
-    command: 'set_ac',
-    status: 'pending',
-    payload: {
-      power: dynPower,
-      temp: dynTemp,
-      mode: dynMode,
-      fan: dynFan,
-      swing: dynSwing,
-      protocol: dynamicProtocol,
-    },
-  };
-
-  // Dispatch dynamic protocol command (Method 1)
-  const dispatchDynamicControl = async (
-    nextOverrides?: Partial<ACState> & { protocol?: string },
-    applyToAppliance: boolean = false
-  ) => {
-    if (!activeNodeId) return;
-    const nextProto = (nextOverrides?.protocol || dynamicProtocol).toUpperCase();
-    const protoOpt = getDynamicProtocolOption(nextProto);
-    const nextState: ACState = {
-      power: nextOverrides?.power ?? dynPower,
-      temp: Math.min(30, Math.max(17, nextOverrides?.temp ?? dynTemp)),
-      mode: nextOverrides?.mode ?? dynMode,
-      fan: nextOverrides?.fan ?? dynFan,
-      swing: nextOverrides?.swing ?? dynSwing,
-    };
-
-    setIsApplyingDynamic(true);
-    setDynamicFeedback(`Mengirim ${nextProto}...`);
-
+  // Activate 30s Remote Scan (learn_ir)
+  const handleStartRemoteScan = async () => {
+    if (!activeNodeId || !onTriggerLearnIr) return;
+    setIsActivatingLearn(true);
+    setLearnFeedback('Mengaktifkan sensor pemindai remote...');
     try {
-      if (applyToAppliance && onApplyDynamicProtocol) {
-        const res = await onApplyDynamicProtocol({
-          esp32Id: activeNodeId,
-          applianceId: primaryAppliance?.id,
-          protocol: nextProto,
-          brand: protoOpt.brand,
-          bits: protoOpt.bits,
-          state: nextState,
-        });
-        setDynamicFeedback(
-          res.ok
-            ? `${nextProto} diterapkan · set_ac (pending)`
-            : res.error || 'Gagal menyimpan perintah'
-        );
-      } else if (onSendTestIrSignal) {
-        const res = await onSendTestIrSignal({
-          esp32Id: activeNodeId,
-          brand: protoOpt.brand,
-          protocol: nextProto,
-          bits: protoOpt.bits,
-          power: nextState.power,
-          temp: nextState.temp,
-          mode: nextState.mode,
-          fan: nextState.fan,
-          swing: nextState.swing,
-          label: `${nextProto} · ${nextState.power ? 'ON' : 'OFF'} · ${nextState.temp}°C · ${nextState.mode.toUpperCase()}`,
-        });
-        setDynamicFeedback(
-          res.ok
-            ? `Terkirim: ${nextProto} · ${nextState.power ? 'ON' : 'OFF'} ${nextState.temp}°C (pending)`
-            : res.error || 'Gagal mengirim perintah'
-        );
-      }
+      await onTriggerLearnIr(activeNodeId);
+      setScanBaselineCodeId(topNodeCode?.id || '');
+      setSelectedCodeId('');
+      setCustomApplianceName(null);
+      setIsListeningIr(true);
+      setScanSecondsLeft(30);
+      setLearnFeedback(
+        'Mode scan aktif (30 detik) · Arahkan remote AC ke perangkat lalu tekan tombol'
+      );
     } finally {
-      setIsApplyingDynamic(false);
+      setIsActivatingLearn(false);
     }
   };
 
-  // Method 2: Activate D6 Learning Mode
-  const handleActivateHardwareLearn = async () => {
-    if (!activeNodeId || !onTriggerLearnIr) return;
-    setIsActivatingLearn(true);
-    setLearnFeedback('Mengirim learn_ir...');
+  // Stop 30s Remote Scan (stop_learn_ir)
+  const handleStopRemoteScan = async () => {
+    setIsListeningIr(false);
+    setScanSecondsLeft(0);
+    if (!activeNodeId || !onTriggerStopLearnIr) {
+      setLearnFeedback('Mode scan remote dihentikan.');
+      return;
+    }
+    setIsStoppingLearn(true);
     try {
-      await onTriggerLearnIr(activeNodeId);
-      setIsListeningIr(true);
-      setLearnFeedback('learn_ir aktif · Tekan Power ke D6');
+      await onTriggerStopLearnIr(activeNodeId);
+      setLearnFeedback('Mode scan remote dihentikan.');
     } finally {
-      setIsActivatingLearn(false);
+      setIsStoppingLearn(false);
     }
   };
 
@@ -298,172 +293,141 @@ export function AutomaticScannerWizard({
     }
   };
 
-  const handleTestLearnedCode = async (captured: LearnedIrCode) => {
-    if (!activeNodeId || !onSendTestIrSignal) return;
-    const matched = matchCapturedProtocolToProfile(
-      captured.protocol,
-      captured.bits,
-      captured.rawHex
-    );
-    setIsSendingTest(true);
-    setLearnFeedback(`Menguji ${matched.protocol}...`);
+  // Replay captured raw signal (replay_ir)
+  const handleReplayCapturedSignal = async (capture?: LearnedIrCode | null) => {
+    const target = capture || activeCapture;
+    if (!activeNodeId || !onTriggerReplayIr || !target) return;
+    setIsReplayingRaw(true);
+    setControlFeedback('Memancarkan ulang sinyal asli remote ke AC...');
     try {
-      const res = await onSendTestIrSignal({
-        esp32Id: activeNodeId,
-        brand: matched.brand,
-        protocol: matched.protocol,
-        bits: matched.bits,
-        power: true,
-        temp: 24,
-        mode: 'cool',
-        fan: 'auto',
-        swing: false,
-        label: `Uji D6 (${matched.protocol} · 24°C ON)`,
-      });
-      setLearnFeedback(
-        res.ok
-          ? `Uji ${matched.protocol} (${matched.bits}-bit) terkirim`
-          : res.error || 'Gagal uji sinyal'
-      );
+      await onTriggerReplayIr(activeNodeId, target.rawData);
+      setControlFeedback('Sinyal asli remote berhasil dipancarkan ke AC');
     } finally {
-      setIsSendingTest(false);
+      setIsReplayingRaw(false);
     }
   };
 
-  const handleUseRealCapturedIr = (captured: LearnedIrCode) => {
-    const matched = matchCapturedProtocolToProfile(
-      captured.protocol,
-      captured.bits,
-      captured.rawHex
-    );
-    setDetectedProfile(matched);
-    setIsListeningIr(false);
-    setApplianceName(`AC ${matched.brand}`);
-    setNameError('');
-    setTestFeedback(`Scan D6 · ${matched.protocol} (${matched.bits}-bit)`);
-  };
-
-  // Method 3: Brand Bruteforce & hardware test_ir
-  const handleSendBruteforceTest = async (profile: IRProtocolProfile) => {
-    if (!activeNodeId || !onSendTestIrSignal) return;
-    setIsSendingTest(true);
-    setLastFiredSignalText(`Mengirim ${profile.protocol}...`);
-    try {
-      const res = await onSendTestIrSignal({
-        esp32Id: activeNodeId,
-        brand: profile.brand,
-        protocol: profile.protocol,
-        bits: profile.bits,
-        power: true,
-        temp: 24,
-        mode: 'cool',
-        fan: 'auto',
-        swing: false,
-        label: `Tes ${profile.brand} (${profile.protocol} · 24°C ON)`,
-      });
-      setLastFiredSignalText(
-        res.ok
-          ? `Terkirim: ${profile.protocol} (${profile.bits}-bit) · pending`
-          : res.error || 'Gagal kirim tes'
-      );
-    } finally {
-      setIsSendingTest(false);
-    }
-  };
-
-  const handleTriggerHardwareTestIr = async () => {
-    if (!activeNodeId || !onTriggerTestIrHardware) return;
-    setIsTriggeringTestIr(true);
-    setLastFiredSignalText('Mengirim test_ir (D2)...');
-    try {
-      await onTriggerTestIrHardware(activeNodeId);
-      setLastFiredSignalText('Terkirim: test_ir D2 (pending)');
-    } finally {
-      setIsTriggeringTestIr(false);
-    }
-  };
-
-  const handleConfirmProfileForSave = (profile: IRProtocolProfile) => {
-    setDetectedProfile(profile);
-    setApplianceName(`AC ${profile.brand}`);
-    setNameError('');
-    setTestFeedback('');
-  };
-
-  const handleFireTestCommand = async (
-    label: string,
-    overridePower?: boolean,
-    overrideTemp?: number
+  // Send live AC control command using detected protocol (set_ac)
+  const handleDispatchLiveControl = async (
+    nextPartial: Partial<ACState>,
+    actionLabel: string
   ) => {
-    if (!detectedProfile || !activeNodeId || !onSendTestIrSignal) return;
-    const powerVal = overridePower ?? testPowerState;
-    const tempVal = overrideTemp ?? testTempState;
-    setIsSendingTest(true);
-    setTestFeedback(`Mengirim ${label}...`);
+    if (!activeNodeId || !activeMatchedProfile || !onSendTestIrSignal) return;
+    const nextState: ACState = {
+      ...controlState,
+      ...nextPartial,
+    };
+    setControlState(nextState);
+    setIsSendingSignal(true);
+    setControlFeedback(`Mengirim ${actionLabel}...`);
     try {
       const res = await onSendTestIrSignal({
         esp32Id: activeNodeId,
-        brand: detectedProfile.brand,
-        protocol: detectedProfile.protocol,
-        bits: detectedProfile.bits,
-        power: powerVal,
-        temp: tempVal,
-        mode: 'cool',
-        fan: 'auto',
-        swing: false,
-        label: `Uji ${detectedProfile.brand} (${detectedProfile.protocol}): ${label}`,
+        brand: activeMatchedProfile.brand,
+        protocol: activeMatchedProfile.protocol,
+        bits: activeMatchedProfile.bits,
+        power: nextState.power,
+        temp: nextState.temp,
+        mode: nextState.mode,
+        fan: nextState.fan,
+        swing: nextState.swing,
+        label: `Kontrol ${activeMatchedProfile.brand}: ${actionLabel}`,
       });
-      setTestFeedback(
+      setControlFeedback(
         res.ok
-          ? `${label} · ${detectedProfile.protocol} (pending)`
-          : res.error || 'Gagal kirim sinyal'
+          ? `${actionLabel} terkirim ke AC (${nextState.temp}°C · ${nextState.mode.toUpperCase()})`
+          : res.error || 'Gagal mengirim perintah ke AC'
       );
     } finally {
-      setIsSendingTest(false);
+      setIsSendingSignal(false);
     }
   };
 
-  const handleSubmitNewAppliance = (e: React.FormEvent) => {
+  const handleSelectCapturedItem = (item: LearnedIrCode) => {
+    setIsListeningIr(false);
+    setSelectedCodeId(item.id);
+    const matched = matchCapturedProtocolToProfile(
+      item.protocol,
+      item.bits,
+      item.rawHex
+    );
+    setCustomApplianceName(`AC ${matched.brand}`);
+    setNameError('');
+    setControlFeedback(
+      `Sinyal ${matched.brand} dipilih · Siap diuji dan disimpan`
+    );
+  };
+
+  const handleApplyToExistingAppliance = async () => {
+    if (
+      !activeNodeId ||
+      !activeMatchedProfile ||
+      !primaryAppliance ||
+      !onApplyDynamicProtocol
+    ) {
+      return;
+    }
+    setIsApplyingExisting(true);
+    setControlFeedback(`Memperbarui ${primaryAppliance.name}...`);
+    try {
+      const res = await onApplyDynamicProtocol({
+        esp32Id: activeNodeId,
+        applianceId: primaryAppliance.id,
+        protocol: activeMatchedProfile.protocol,
+        brand: activeMatchedProfile.brand,
+        bits: activeMatchedProfile.bits,
+        state: controlState,
+      });
+      setControlFeedback(
+        res.ok
+          ? `Kontrol ${primaryAppliance.name} berhasil diperbarui ke sinyal remote ini`
+          : res.error || 'Gagal memperbarui perangkat AC'
+      );
+    } finally {
+      setIsApplyingExisting(false);
+    }
+  };
+
+  const handleSaveAndBuildController = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detectedProfile) return;
+    if (!activeMatchedProfile) return;
     const trimmed = applianceName.trim();
     if (!trimmed) {
       setNameError('Nama AC wajib diisi.');
       return;
     }
 
-    const methodLabel =
-      activeMethod === 'dynamic_protocol'
-        ? 'Protokol Dinamis'
-        : activeMethod === 'ir_remote'
-        ? 'Learning D6'
-        : 'Scan Merek';
-
     onSaveScannedAppliance({
       esp32Id: activeNodeId,
       name: trimmed,
-      brand: detectedProfile.brand,
-      protocol: detectedProfile.protocol,
-      protocolBits: detectedProfile.bits,
+      brand: activeMatchedProfile.brand,
+      protocol: activeMatchedProfile.protocol,
+      protocolBits: activeMatchedProfile.bits,
       irTxPin: selectedIrTxPin,
-      tierMethod: `${methodLabel} (${selectedChannelInfo.shortBadge})`,
+      tierMethod: `Scan Remote (${selectedChannelInfo.shortBadge})`,
+      initialState: controlState,
     });
   };
 
   return (
     <div className="space-y-4 sm:space-y-5">
-      {/* Executive Header */}
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-50">
-          Scanner IR AC
-        </h1>
-        <span className="rounded-full bg-slate-100 dark:bg-zinc-800 px-3 py-1 text-xs font-semibold text-slate-600 dark:text-zinc-300">
-          {DYNAMIC_IR_PROTOCOL_OPTIONS.length} Protokol · {AC_BRANDS.length}{' '}
-          Merek
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-50">
+            Scan Remote AC
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+            Arahkan remote AC ke perangkat, deteksi sinyal otomatis, lalu simpan &amp; kontrol AC Anda
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 px-3 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+          <Radio className="w-3.5 h-3.5" />
+          <span>Scan Menggunakan Remote</span>
         </span>
       </div>
 
-      {/* Hardware Node Status Strip (device_nodes) */}
+      {/* Status Perangkat */}
       <section className="rounded-2xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
         <div className="flex items-center gap-3 min-w-0">
           <div
@@ -482,7 +446,9 @@ export function AutomaticScannerWizard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-50 truncate">
-                {selectedHub?.name || 'Belum Ada Node'}
+                {selectedHub
+                  ? formatFriendlyDeviceName(selectedHub.name)
+                  : 'Belum Ada Perangkat'}
               </span>
               <span
                 className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
@@ -491,25 +457,20 @@ export function AutomaticScannerWizard({
                     : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/25'
                 }`}
               >
-                {selectedHubOnline ? 'Online' : 'Offline'}
+                {selectedHubOnline ? 'Terhubung' : 'Terputus'}
               </span>
-              {selectedHub?.firmwareVersion && (
-                <span className="font-mono text-[10px] text-slate-500 dark:text-zinc-400">
-                  {selectedHub.firmwareVersion}
-                </span>
-              )}
             </div>
-            <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 truncate font-mono">
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
               {selectedHub
                 ? [
-                    selectedHub.id,
-                    selectedHub.wifiSsid,
-                    selectedHub.ipAddress,
-                    formatLastSeenLabel(selectedHub.lastSeen, nowMs),
+                    selectedHub.wifiSsid
+                      ? `WiFi ${selectedHub.wifiSsid}`
+                      : null,
+                    `Aktif ${formatLastSeenLabel(selectedHub.lastSeen, nowMs)}`,
                   ]
                     .filter(Boolean)
                     .join(' · ')
-                : 'Node belum terdaftar'}
+                : 'Perangkat belum terdaftar'}
             </p>
           </div>
         </div>
@@ -517,14 +478,14 @@ export function AutomaticScannerWizard({
         <div className="flex items-center gap-2 shrink-0">
           {esp32Nodes.length > 1 && (
             <select
-              aria-label="Pilih Node ESP8266"
+              aria-label="Pilih Perangkat"
               value={activeNodeId}
               onChange={(e) => setSelectedEsp32Id(e.target.value)}
               className="h-8 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-2.5 text-xs font-semibold text-slate-800 dark:text-zinc-200"
             >
               {esp32Nodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {n.name}
+                  {formatFriendlyDeviceName(n.name)}
                 </option>
               ))}
             </select>
@@ -541,810 +502,617 @@ export function AutomaticScannerWizard({
                   isRefreshingCodes ? 'animate-spin' : ''
                 }`}
               />
-              <span>Sinkronkan</span>
+              <span>Segarkan</span>
             </button>
           )}
         </div>
       </section>
 
-      {/* 3 METODE KONFIGURASI & SCANNING AC */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <button
-          type="button"
-          onClick={() => setActiveMethod('dynamic_protocol')}
-          className={`rounded-2xl border px-4 py-3 text-left transition-all flex items-center gap-3 shadow-xs ${
-            activeMethod === 'dynamic_protocol'
-              ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500'
-              : 'border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 hover:border-sky-500/40'
-          }`}
-        >
-          <div
-            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-              activeMethod === 'dynamic_protocol'
-                ? 'bg-sky-500 text-white shadow-sm shadow-sky-500/30'
-                : 'bg-sky-500/10 text-sky-500'
-            }`}
-          >
-            <Sliders className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <span className="text-sm font-bold text-slate-900 dark:text-zinc-50 block truncate">
-              1. Protokol Dinamis
-            </span>
-            <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 block truncate">
-              {DYNAMIC_IR_PROTOCOL_OPTIONS.length} Protokol · Tanpa Flash
-            </span>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveMethod('ir_remote')}
-          className={`rounded-2xl border px-4 py-3 text-left transition-all flex items-center gap-3 shadow-xs ${
-            activeMethod === 'ir_remote'
-              ? 'border-emerald-500 bg-emerald-500/10 ring-1 ring-emerald-500'
-              : 'border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 hover:border-emerald-500/40'
-          }`}
-        >
-          <div
-            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-              activeMethod === 'ir_remote'
-                ? 'bg-emerald-500 text-zinc-950 shadow-sm shadow-emerald-500/30'
-                : 'bg-emerald-500/10 text-emerald-500'
-            }`}
-          >
-            <Radio className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <span className="text-sm font-bold text-slate-900 dark:text-zinc-50 block truncate">
-              2. Learning Remote
-            </span>
-            <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 block truncate">
-              Sensor D6 · VS1838B
-            </span>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveMethod('smart_bruteforce')}
-          className={`rounded-2xl border px-4 py-3 text-left transition-all flex items-center gap-3 shadow-xs ${
-            activeMethod === 'smart_bruteforce'
-              ? 'border-amber-500 bg-amber-500/10 ring-1 ring-amber-500'
-              : 'border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 hover:border-amber-500/40'
-          }`}
-        >
-          <div
-            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-              activeMethod === 'smart_bruteforce'
-                ? 'bg-amber-500 text-zinc-950 shadow-sm shadow-amber-500/30'
-                : 'bg-amber-500/10 text-amber-500'
-            }`}
-          >
-            <Zap className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <span className="text-sm font-bold text-slate-900 dark:text-zinc-50 block truncate">
-              3. Scan Merek
-            </span>
-            <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 block truncate">
-              {AC_BRANDS.length} Merek · IR D2
-            </span>
-          </div>
-        </button>
-      </div>
-
-      {/* ================================================================= */}
-      {/* METODE 1: PEMILIHAN MEREK / PROTOKOL AC SECARA DINAMIS            */}
-      {/* ================================================================= */}
-      {activeMethod === 'dynamic_protocol' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Left Panel: Dropdown Protokol & Terapkan */}
-          <section className="lg:col-span-5 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 space-y-4 shadow-sm flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-zinc-50">
-                  Merek &amp; Protokol AC
-                </h2>
-                <span className="rounded-lg bg-slate-100 dark:bg-zinc-800 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:text-zinc-300">
-                  IRremoteESP8266
-                </span>
-              </div>
-
-              <div className="space-y-2">
-                <label
-                  htmlFor="scanner-dynamic-protocol"
-                  className="sr-only"
-                >
-                  Pilih Protokol IR AC
-                </label>
-                <select
-                  id="scanner-dynamic-protocol"
-                  value={dynamicProtocol}
-                  onChange={(e) => setDynamicProtocol(e.target.value)}
-                  className="w-full h-11 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3 text-xs sm:text-sm font-semibold text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                >
-                  {DYNAMIC_IR_PROTOCOL_OPTIONS.map((opt) => (
-                    <option key={opt.protocol} value={opt.protocol}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-zinc-400">
-                  <span className="font-semibold text-slate-700 dark:text-zinc-200">
-                    {selectedDynamicOpt.brand}
-                  </span>
-                  <span className="font-mono">
-                    {selectedDynamicOpt.protocol} · {selectedDynamicOpt.bits}-bit
-                  </span>
-                </div>
-              </div>
-
-              {primaryAppliance && (
-                <div className="rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/70 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 dark:text-zinc-500 block">
-                      Unit Aktif
-                    </span>
-                    <span className="font-bold text-slate-900 dark:text-zinc-100 truncate block">
-                      {primaryAppliance.name}
-                    </span>
-                  </div>
-                  <span className="font-mono text-[11px] font-bold rounded-lg bg-sky-500/10 text-sky-600 dark:text-sky-400 px-2 py-1 shrink-0">
-                    {primaryAppliance.protocol}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2.5 pt-2">
-              <motion.button
-                whileTap={{ scale: 0.98 }}
-                type="button"
-                disabled={!activeNodeId || isApplyingDynamic}
-                onClick={() => void dispatchDynamicControl(undefined, true)}
-                className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-sky-500 hover:bg-sky-400 text-white px-4 text-xs sm:text-sm font-bold shadow-sm shadow-sky-500/20 disabled:opacity-50 transition-colors"
-              >
-                {isApplyingDynamic ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Send className="w-4 h-4" />
-                )}
-                <span>Terapkan Protokol</span>
-              </motion.button>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleConfirmProfileForSave({
-                      id: `prof-dyn-${selectedDynamicOpt.protocol.toLowerCase()}`,
-                      brand: selectedDynamicOpt.brand,
-                      protocol: selectedDynamicOpt.protocol,
-                      modelSeries: selectedDynamicOpt.label,
-                      bits: selectedDynamicOpt.bits,
-                      sampleHex: '0x0',
-                      notes: `Dinamis ${selectedDynamicOpt.protocol}`,
-                    })
-                  }
-                  className="h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:border-sky-500/50 px-3 text-xs font-semibold text-slate-700 dark:text-zinc-200 transition-colors"
-                >
-                  + Simpan AC
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowJsonPreview((v) => !v)}
-                  className="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:border-sky-500/50 px-3 text-xs font-semibold text-slate-700 dark:text-zinc-200 transition-colors"
-                >
-                  <Code2 className="w-3.5 h-3.5 text-sky-500" />
-                  <span>{showJsonPreview ? 'Tutup JSON' : 'Payload JSON'}</span>
-                </button>
-              </div>
-            </div>
-          </section>
-
-          {/* Right Panel: Live AC Test Controls (Power, 17-30°C, Mode, Fan, Swing) */}
-          <section className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 space-y-4 shadow-sm flex flex-col justify-between">
-            <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-zinc-50 truncate">
-                    Kontrol Uji
-                  </h3>
-                  <span className="rounded-lg bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 font-mono text-[11px] font-bold text-sky-600 dark:text-sky-400 shrink-0">
-                    set_ac · {dynamicProtocol}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={!activeNodeId || isApplyingDynamic}
-                  onClick={() => {
-                    const next = !dynPower;
-                    setDynPower(next);
-                    void dispatchDynamicControl({ power: next }, false);
-                  }}
-                  className={`h-9 inline-flex items-center gap-1.5 rounded-full px-3.5 text-xs font-bold transition-all disabled:opacity-50 ${
-                    dynPower
-                      ? 'bg-emerald-500 text-zinc-950 shadow-sm shadow-emerald-500/25'
-                      : 'bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300'
-                  }`}
-                >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>{dynPower ? 'ON' : 'OFF'}</span>
-                </button>
-              </div>
-
-              {/* Suhu 17-30°C */}
-              <div className="rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/70 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-slate-700 dark:text-zinc-300">
-                    Suhu <span className="font-mono font-normal text-slate-400">17–30°C</span>
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      aria-label="Turunkan suhu tes"
-                      disabled={!activeNodeId || isApplyingDynamic || dynTemp <= 17}
-                      onClick={() => {
-                        const next = Math.max(17, dynTemp - 1);
-                        setDynTemp(next);
-                        setDynPower(true);
-                        void dispatchDynamicControl({ power: true, temp: next }, false);
-                      }}
-                      className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center justify-center text-slate-700 dark:text-zinc-200 disabled:opacity-40"
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="font-mono text-lg font-bold tabular-nums text-slate-900 dark:text-zinc-50 w-12 text-center">
-                      {dynTemp}°C
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Naikkan suhu tes"
-                      disabled={!activeNodeId || isApplyingDynamic || dynTemp >= 30}
-                      onClick={() => {
-                        const next = Math.min(30, dynTemp + 1);
-                        setDynTemp(next);
-                        setDynPower(true);
-                        void dispatchDynamicControl({ power: true, temp: next }, false);
-                      }}
-                      className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 flex items-center justify-center text-slate-700 dark:text-zinc-200 disabled:opacity-40"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <span className="text-[11px] font-mono text-slate-500">17°</span>
-                  <input
-                    type="range"
-                    aria-label="Geser suhu protokol dinamis"
-                    min={17}
-                    max={30}
-                    step={1}
-                    value={dynTemp}
-                    onChange={(e) => setDynTemp(Number(e.target.value))}
-                    onMouseUp={() =>
-                      void dispatchDynamicControl(
-                        { power: true, temp: dynTemp },
-                        false
-                      )
-                    }
-                    onTouchEnd={() =>
-                      void dispatchDynamicControl(
-                        { power: true, temp: dynTemp },
-                        false
-                      )
-                    }
-                    className="w-full h-2 accent-sky-500 cursor-pointer"
-                  />
-                  <span className="text-[11px] font-mono text-slate-500">30°</span>
-                </div>
-              </div>
-
-              {/* Mode & Fan Speed Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <span className="text-xs font-bold text-slate-700 dark:text-zinc-300">
-                    Mode
-                  </span>
-                  <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800">
-                    {(
-                      [
-                        { id: 'cool', label: 'Cool', icon: Snowflake },
-                        { id: 'dry', label: 'Dry', icon: Droplets },
-                        { id: 'fan', label: 'Fan', icon: Fan },
-                        { id: 'auto', label: 'Auto', icon: Sparkles },
-                      ] as const
-                    ).map((m) => {
-                      const Icon = m.icon;
-                      const active = dynMode === m.id;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          disabled={!activeNodeId || isApplyingDynamic}
-                          onClick={() => {
-                            setDynMode(m.id);
-                            setDynPower(true);
-                            void dispatchDynamicControl(
-                              { power: true, mode: m.id },
-                              false
-                            );
-                          }}
-                          className={`h-9 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
-                            active
-                              ? 'bg-sky-500 text-white shadow-2xs'
-                              : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
-                          }`}
-                        >
-                          <Icon className="w-3 h-3 shrink-0" />
-                          <span>{m.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="text-xs font-bold text-slate-700 dark:text-zinc-300">
-                    Fan Speed
-                  </span>
-                  <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800">
-                    {(
-                      [
-                        { id: 'auto', label: 'Auto' },
-                        { id: 'low', label: 'Low' },
-                        { id: 'med', label: 'Med' },
-                        { id: 'high', label: 'High' },
-                      ] as const
-                    ).map((f) => {
-                      const active = dynFan === f.id;
-                      return (
-                        <button
-                          key={f.id}
-                          type="button"
-                          disabled={!activeNodeId || isApplyingDynamic}
-                          onClick={() => {
-                            setDynFan(f.id);
-                            setDynPower(true);
-                            void dispatchDynamicControl(
-                              { power: true, fan: f.id },
-                              false
-                            );
-                          }}
-                          className={`h-9 rounded-lg text-[11px] font-bold transition-colors ${
-                            active
-                              ? 'bg-sky-500 text-white shadow-2xs'
-                              : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100'
-                          }`}
-                        >
-                          {f.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-
-              {/* Swing Toggle */}
-              <div className="flex items-center justify-between rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/70 px-3.5 py-2.5">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-zinc-200">
-                  <ArrowUpDown className="w-4 h-4 text-sky-500" />
-                  <span>Swing Louver</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={!activeNodeId || isApplyingDynamic}
-                  onClick={() => {
-                    const next = !dynSwing;
-                    setDynSwing(next);
-                    void dispatchDynamicControl({ swing: next }, false);
-                  }}
-                  className={`h-8 rounded-xl px-3.5 text-xs font-bold transition-colors ${
-                    dynSwing
-                      ? 'bg-sky-500 text-white'
-                      : 'bg-slate-200 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300'
-                  }`}
-                >
-                  {dynSwing ? 'ON' : 'OFF'}
-                </button>
-              </div>
-            </div>
-
-            {showJsonPreview && (
-              <pre className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-950 text-sky-300 p-3.5 text-[11px] font-mono overflow-x-auto leading-relaxed">
-                {JSON.stringify(dynamicPayloadPreview, null, 2)}
-              </pre>
-            )}
-
-            {dynamicFeedback && (
-              <p className="text-xs font-medium text-sky-600 dark:text-sky-400 bg-sky-500/10 border border-sky-500/20 rounded-xl px-3 py-2">
-                {dynamicFeedback}
-              </p>
-            )}
-          </section>
-        </div>
-      )}
-
-      {/* ================================================================= */}
-      {/* METODE 2: LEARNING / SCAN REMOTE ASLI (SENSOR D6 + ir_learned_codes) */}
-      {/* ================================================================= */}
-      {activeMethod === 'ir_remote' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Card Radar Penerima IR D6 */}
-          <section className="lg:col-span-5 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-6 flex flex-col items-center justify-center shadow-sm relative overflow-hidden">
-            <div className="relative w-36 h-36 flex items-center justify-center">
-              {isListeningIr ? (
+      {/* MAIN GRID: LEFT = PEMINDAI REMOTE (30 DETIK), RIGHT = SINYAL TERDETEKSI -> SIMPAN & BUAT KONTROL */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        {/* LEFT COLUMN (5 COLS): Pemindai Remote & Riwayat Tangkapan */}
+        <div className="lg:col-span-5 flex flex-col gap-4">
+          {/* Card 1: Pemindai Sinyal Remote (30 Detik) */}
+          <section className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 sm:p-6 flex flex-col items-center justify-center shadow-sm relative overflow-hidden">
+            <div className="relative w-32 h-32 flex items-center justify-center">
+              {effectiveIsListening ? (
                 <>
-                  <div className="absolute inset-1 rounded-full border border-dashed border-emerald-500/35" />
+                  <div className="absolute inset-1 rounded-full border border-dashed border-emerald-500/40" />
                   <motion.div
                     animate={{ rotate: 360 }}
                     transition={{
-                      duration: 3,
+                      duration: 2.8,
                       repeat: Infinity,
                       ease: 'linear',
                     }}
-                    className="absolute inset-2 rounded-full bg-conic from-emerald-500/25 via-emerald-500/5 to-transparent"
+                    className="absolute inset-2 rounded-full bg-conic from-emerald-500/30 via-emerald-500/5 to-transparent"
                   />
                   <motion.div
-                    animate={{ scale: [0.65, 1.35], opacity: [0.7, 0] }}
+                    animate={{ scale: [0.65, 1.35], opacity: [0.75, 0] }}
                     transition={{
-                      duration: 2.2,
+                      duration: 2,
                       repeat: Infinity,
                       ease: 'easeOut',
                     }}
-                    className="absolute w-28 h-28 rounded-full border-2 border-emerald-400/60 bg-emerald-500/10"
+                    className="absolute w-24 h-24 rounded-full border-2 border-emerald-400/60 bg-emerald-500/10"
                   />
                 </>
               ) : (
-                <div className="absolute w-28 h-28 rounded-full border border-sky-500/25 bg-sky-500/5" />
+                <div className="absolute w-24 h-24 rounded-full border border-sky-500/25 bg-sky-500/5" />
               )}
 
               <div
-                className={`relative z-10 w-16 h-16 rounded-full flex items-center justify-center shadow-lg ${
-                  isListeningIr
+                className={`relative z-10 w-14 h-14 rounded-full flex items-center justify-center shadow-lg ${
+                  effectiveIsListening
                     ? 'bg-emerald-500 text-zinc-950 shadow-emerald-500/30'
                     : 'bg-sky-500 text-white shadow-sky-500/30'
                 }`}
               >
-                <Radio className="w-7 h-7" />
+                <Radio className="w-6 h-6" />
               </div>
             </div>
 
-            <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+            <div className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 px-3 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  isListeningIr ? 'bg-emerald-500 animate-ping' : 'bg-sky-500'
+                  effectiveIsListening ? 'bg-emerald-500 animate-ping' : 'bg-sky-500'
                 }`}
               />
               <span>
-                {isListeningIr ? 'Learning D6 Aktif' : 'Sensor D6 Siap'}
+                {effectiveIsListening
+                  ? `Memindai Remote... (${scanSecondsLeft} dtk)`
+                  : 'Siap Memindai Remote'}
               </span>
             </div>
 
-            <p className="mt-2.5 text-sm font-bold text-slate-900 dark:text-zinc-100 text-center font-mono">
-              {latestNodeIrCapture
-                ? `${latestNodeIrCapture.protocol} · ${latestNodeIrCapture.bits}-bit`
-                : 'D6 (GPIO 12) · VS1838B'}
+            <p className="mt-2 text-sm font-bold text-slate-900 dark:text-zinc-100 text-center">
+              {activeMatchedProfile
+                ? `Terdeteksi: ${activeMatchedProfile.brand}`
+                : 'Arahkan Remote AC ke Perangkat'}
             </p>
 
-            <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
               <span className="rounded-lg bg-slate-100 dark:bg-zinc-800/80 px-2 py-0.5">
-                1. Aktifkan
+                1. Mulai Scan
               </span>
               <span>→</span>
               <span className="rounded-lg bg-slate-100 dark:bg-zinc-800/80 px-2 py-0.5">
-                2. Arahkan Remote
+                2. Tekan Remote
               </span>
               <span>→</span>
               <span className="rounded-lg bg-slate-100 dark:bg-zinc-800/80 px-2 py-0.5">
-                3. Tekan Power
+                3. Simpan &amp; Kontrol
               </span>
             </div>
 
-            <button
-              type="button"
-              disabled={!activeNodeId || isActivatingLearn}
-              onClick={() => void handleActivateHardwareLearn()}
-              className="mt-4 w-full h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs sm:text-sm font-bold disabled:opacity-45 transition-colors shadow-sm shadow-emerald-500/20"
-            >
-              {isActivatingLearn ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
+            <div className="mt-4 w-full flex items-center gap-2">
+              {!effectiveIsListening ? (
+                <button
+                  type="button"
+                  disabled={!activeNodeId || isActivatingLearn}
+                  onClick={() => void handleStartRemoteScan()}
+                  className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs sm:text-sm font-bold disabled:opacity-45 transition-colors shadow-sm shadow-emerald-500/20"
+                >
+                  {isActivatingLearn ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Radio className="w-4 h-4" />
+                  )}
+                  <span>Mulai Scan Remote (30 Detik)</span>
+                </button>
               ) : (
-                <Radio className="w-4 h-4" />
+                <button
+                  type="button"
+                  disabled={isStoppingLearn}
+                  onClick={() => void handleStopRemoteScan()}
+                  className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-bold disabled:opacity-45 transition-colors shadow-sm"
+                >
+                  {isStoppingLearn ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Square className="w-4 h-4" />
+                  )}
+                  <span>Hentikan Scan ({scanSecondsLeft}d)</span>
+                </button>
               )}
-              <span>Aktifkan Learning D6</span>
-            </button>
+            </div>
 
-            {learnFeedback && (
-              <p className="mt-3 text-[11px] text-center font-medium text-emerald-600 dark:text-emerald-400">
-                {learnFeedback}
+            {(hasNewCodeDuringScan || learnFeedback) && (
+              <p className="mt-2.5 text-[11px] text-center font-medium text-emerald-700 dark:text-emerald-400">
+                {hasNewCodeDuringScan && activeMatchedProfile
+                  ? `Sinyal remote ${activeMatchedProfile.brand} terdeteksi! Silakan uji kontrol dan simpan.`
+                  : learnFeedback}
               </p>
             )}
           </section>
 
-          {/* Card Riwayat Hasil Scan Asli (Supabase ir_learned_codes) */}
-          <section className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 space-y-3.5 shadow-sm flex flex-col justify-between">
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-zinc-50 truncate">
-                    Hasil Scan D6 ({nodeLearnedCodes.length})
-                  </h3>
-                  <span className="rounded-lg bg-slate-100 dark:bg-zinc-800 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:text-zinc-300 shrink-0">
-                    ir_learned_codes
-                  </span>
-                </div>
+          {/* Card 2: Daftar Hasil Scan Remote */}
+          <section className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-4 sm:p-5 space-y-3 shadow-sm flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-50">
+                Hasil Scan Remote ({nodeLearnedCodes.length})
+              </h2>
+              {onRefreshSync && (
+                <button
+                  type="button"
+                  disabled={isRefreshingCodes}
+                  onClick={() => void handleRefreshLearnedCodes()}
+                  className="h-7 inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-2.5 text-[11px] font-semibold text-slate-700 dark:text-zinc-200"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 text-emerald-500 ${
+                      isRefreshingCodes ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>Muat Ulang</span>
+                </button>
+              )}
+            </div>
 
-                {onRefreshSync && (
-                  <button
-                    type="button"
-                    disabled={isRefreshingCodes}
-                    onClick={() => void handleRefreshLearnedCodes()}
-                    className="h-8 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-3 text-xs font-semibold text-slate-700 dark:text-zinc-200"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 text-emerald-500 ${
-                        isRefreshingCodes ? 'animate-spin' : ''
-                      }`}
-                    />
-                    <span>Muat Ulang</span>
-                  </button>
-                )}
+            {nodeLearnedCodes.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-300 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-950/60 p-6 text-center space-y-1.5">
+                <Radio className="w-5 h-5 text-slate-400 mx-auto" />
+                <p className="text-xs font-bold text-slate-700 dark:text-zinc-200">
+                  Belum Ada Sinyal Remote
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Klik Mulai Scan Remote lalu tekan tombol pada remote AC Anda
+                </p>
               </div>
+            ) : (
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {nodeLearnedCodes.map((item) => {
+                  const matched = matchCapturedProtocolToProfile(
+                    item.protocol,
+                    item.bits,
+                    item.rawHex
+                  );
+                  const isSelected = activeCapture?.id === item.id;
+                  const pulseCount = item.rawData
+                    ? item.rawData.split(',').filter(Boolean).length
+                    : 0;
 
-              {nodeLearnedCodes.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-300 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-950/60 p-8 text-center space-y-2">
-                  <Radio className="w-6 h-6 text-slate-400 mx-auto" />
-                  <p className="text-xs font-bold text-slate-700 dark:text-zinc-200">
-                    Belum Ada Sinyal
-                  </p>
-                  <p className="text-[11px] font-mono text-slate-500 dark:text-zinc-400">
-                    learn_ir → Sensor D6 → ir_learned_codes
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-                  {nodeLearnedCodes.map((item) => (
+                  return (
                     <div
                       key={item.id}
-                      className="rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      onClick={() => handleSelectCapturedItem(item)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectCapturedItem(item);
+                        }
+                      }}
+                      className={`rounded-2xl border p-3 flex items-center justify-between gap-2.5 cursor-pointer transition-all ${
+                        isSelected
+                          ? 'border-emerald-500 bg-emerald-500/10 ring-1 ring-emerald-500'
+                          : 'border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/70 hover:border-emerald-500/40'
+                      }`}
                     >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-2 py-0.5">
-                            {item.protocol}
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-0.5">
+                            {matched.brand}
                           </span>
-                          <span className="text-xs font-mono font-semibold text-slate-700 dark:text-zinc-200">
-                            {item.bits}-bit
+                          <span className="text-[11px] font-mono font-semibold text-slate-600 dark:text-zinc-300">
+                            {matched.protocol}
                           </span>
-                          <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                            {formatLastSeenLabel(item.createdAt, nowMs)}
-                          </span>
+                          {pulseCount > 0 && (
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-zinc-400">
+                              · {pulseCount} pulsa
+                            </span>
+                          )}
                         </div>
-                        {item.rawHex && (
-                          <p className="text-[11px] font-mono text-slate-500 dark:text-zinc-400 truncate">
-                            {item.rawHex}
-                          </p>
-                        )}
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                          Terdeteksi {formatLastSeenLabel(item.createdAt, nowMs)}
+                        </p>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={isSendingTest}
-                          onClick={() => void handleTestLearnedCode(item)}
-                          className="h-8 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-sky-500/50 px-3 text-xs font-bold text-slate-700 dark:text-zinc-200 transition-colors"
+                        {onTriggerReplayIr && (
+                          <button
+                            type="button"
+                            disabled={isReplayingRaw}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleReplayCapturedSignal(item);
+                            }}
+                            className="h-7 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-sky-500/50 px-2.5 text-[11px] font-bold text-slate-700 dark:text-zinc-200 transition-colors"
+                          >
+                            Tes Sinyal
+                          </button>
+                        )}
+                        <span
+                          className={`h-7 inline-flex items-center rounded-lg px-2.5 text-[11px] font-bold ${
+                            isSelected
+                              ? 'bg-emerald-500 text-zinc-950'
+                              : 'bg-slate-200/80 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300'
+                          }`}
                         >
-                          Uji
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleUseRealCapturedIr(item)}
-                          className="h-8 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-3 text-xs font-bold transition-colors"
-                        >
-                          Pakai
-                        </button>
+                          {isSelected ? 'Aktif' : 'Pilih'}
+                        </span>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </section>
-        </div>
-      )}
-
-      {/* ================================================================= */}
-      {/* METODE 3: UJI & SCAN OTOMATIS MEREK (BRUTEFORCE + test_ir)        */}
-      {/* ================================================================= */}
-      {activeMethod === 'smart_bruteforce' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Card Pilih Merek AC */}
-          <section className="lg:col-span-6 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 space-y-3 shadow-sm">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-50">
-                Merek AC ({filteredBrands.length})
-              </h3>
-              <div className="relative w-full sm:w-48">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={brandSearchQuery}
-                  onChange={(e) => setBrandSearchQuery(e.target.value)}
-                  placeholder="Cari merek..."
-                  className="w-full h-8 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 pl-8 pr-2.5 text-xs text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                />
+                  );
+                })}
               </div>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-72 overflow-y-auto pr-1">
-              {filteredBrands.map((brand) => {
-                const active = selectedBrand === brand;
-                return (
-                  <button
-                    key={brand}
-                    type="button"
-                    onClick={() => {
-                      setSelectedBrand(brand);
-                      setBruteforceIndex(0);
-                      setLastFiredSignalText('');
-                    }}
-                    className={`min-h-[40px] rounded-xl px-3 text-xs font-bold border transition-all truncate ${
-                      active
-                        ? 'border-amber-500 bg-amber-500/10 text-amber-600 dark:text-amber-400 ring-1 ring-amber-500'
-                        : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 text-slate-700 dark:text-zinc-300 hover:border-amber-500/40'
-                    }`}
-                  >
-                    {brand}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Card Pengujian Kandidat Protokol */}
-          <section className="lg:col-span-6 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 space-y-4 shadow-sm flex flex-col justify-between">
-            {activeBruteforceProfile && (
-              <>
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="font-mono text-xs text-amber-600 dark:text-amber-400 font-bold">
-                        {bruteforceIndex + 1}/{brandCandidates.length} ·{' '}
-                        {activeBruteforceProfile.protocol} ·{' '}
-                        {activeBruteforceProfile.bits}-bit
-                      </span>
-                      <h3 className="text-base font-bold text-slate-900 dark:text-zinc-100 mt-0.5 truncate">
-                        {selectedBrand} #{bruteforceIndex + 1}
-                      </h3>
-                      <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
-                        {activeBruteforceProfile.modelSeries}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={bruteforceIndex === 0}
-                        onClick={() =>
-                          setBruteforceIndex((i) => Math.max(0, i - 1))
-                        }
-                        className="h-8 rounded-xl border border-slate-300 dark:border-zinc-700 px-2.5 text-xs font-semibold disabled:opacity-40"
-                      >
-                        Prev
-                      </button>
-                      <button
-                        type="button"
-                        disabled={bruteforceIndex >= brandCandidates.length - 1}
-                        onClick={() =>
-                          setBruteforceIndex((i) =>
-                            Math.min(brandCandidates.length - 1, i + 1)
-                          )
-                        }
-                        className="h-8 rounded-xl border border-slate-300 dark:border-zinc-700 px-2.5 text-xs font-semibold disabled:opacity-40"
-                      >
-                        Next
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden">
-                    <div
-                      className="h-full bg-amber-500 transition-all duration-300"
-                      style={{
-                        width: `${
-                          ((bruteforceIndex + 1) /
-                            Math.max(1, brandCandidates.length)) *
-                          100
-                        }%`,
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-2.5 pt-2">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <motion.button
-                      whileTap={{ scale: 0.96 }}
-                      type="button"
-                      disabled={!activeNodeId || isSendingTest}
-                      onClick={() =>
-                        void handleSendBruteforceTest(activeBruteforceProfile)
-                      }
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 hover:border-amber-500/60 px-4 text-xs font-bold text-slate-800 dark:text-zinc-100 disabled:opacity-45"
-                    >
-                      {isSendingTest ? (
-                        <Loader2 className="w-4 h-4 text-amber-500 animate-spin" />
-                      ) : (
-                        <Zap className="w-4 h-4 text-amber-500" />
-                      )}
-                      <span>Tes Nyala</span>
-                    </motion.button>
-
-                    <motion.button
-                      whileTap={{ scale: 0.96 }}
-                      type="button"
-                      onClick={() =>
-                        handleConfirmProfileForSave(activeBruteforceProfile)
-                      }
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 px-4 text-xs sm:text-sm font-bold shadow-sm shadow-emerald-500/20"
-                    >
-                      <Volume2 className="w-4 h-4" />
-                      <span>AC Respon</span>
-                    </motion.button>
-                  </div>
-
-                  {onTriggerTestIrHardware && (
-                    <button
-                      type="button"
-                      disabled={!activeNodeId || isTriggeringTestIr}
-                      onClick={() => void handleTriggerHardwareTestIr()}
-                      className="w-full h-9 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:border-sky-500/50 text-xs font-semibold text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
-                    >
-                      {isTriggeringTestIr ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500" />
-                      ) : (
-                        <Cpu className="w-3.5 h-3.5 text-sky-500" />
-                      )}
-                      <span>Tes IR D2 (test_ir)</span>
-                    </button>
-                  )}
-
-                  {lastFiredSignalText && (
-                    <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                      {lastFiredSignalText}
-                    </p>
-                  )}
-                </div>
-              </>
             )}
           </section>
         </div>
-      )}
 
-      {/* LIVE ANTREAN PERINTAH SUPABASE (device_commands) */}
+        {/* RIGHT COLUMN (7 COLS): Sinyal Terdeteksi -> Kontrol Langsung & Simpan Perangkat AC */}
+        <section className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 sm:p-6 shadow-sm flex flex-col justify-between gap-5">
+          {!activeCapture || !activeMatchedProfile ? (
+            <div className="my-auto py-12 text-center space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-sky-500 flex items-center justify-center mx-auto">
+                <Sliders className="w-6 h-6" />
+              </div>
+              <div className="space-y-1 max-w-sm mx-auto">
+                <h2 className="text-base font-bold text-slate-900 dark:text-zinc-50">
+                  Menunggu Sinyal Remote Terdeteksi
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+                  Tekan tombol <strong>Mulai Scan Remote (30 Detik)</strong> di sebelah kiri lalu tekan tombol Power pada remote AC Anda. Setelah sinyal tertangkap, panel kontrol dan penyimpanan AC akan muncul otomatis di sini.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Top Detected Signal Header + Replay Button */}
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-slate-100 dark:border-zinc-800">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                      <CheckCircle2 className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-full px-2.5 py-0.5">
+                          Sinyal Remote Terdeteksi
+                        </span>
+                        <span className="text-xs font-mono font-bold text-slate-600 dark:text-zinc-300">
+                          {activeMatchedProfile.protocol} ({activeMatchedProfile.bits}-bit)
+                        </span>
+                        {activePulseCount > 0 && (
+                          <span className="text-[11px] font-mono text-slate-500 dark:text-zinc-400">
+                            · {activePulseCount} titik pulsa
+                          </span>
+                        )}
+                      </div>
+                      <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-50 mt-0.5 truncate">
+                        {activeMatchedProfile.brand} — {activeMatchedProfile.modelSeries}
+                      </h2>
+                    </div>
+                  </div>
+
+                  {onTriggerReplayIr && (
+                    <button
+                      type="button"
+                      disabled={!activeNodeId || isReplayingRaw}
+                      onClick={() => void handleReplayCapturedSignal(activeCapture)}
+                      className="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 px-3.5 text-xs font-bold text-sky-700 dark:text-sky-300 shrink-0 disabled:opacity-45 transition-colors"
+                    >
+                      {isReplayingRaw ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>Pancar Ulang Sinyal Remote</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Interactive Live AC Controls Built from Detected Signal */}
+                <div className="rounded-2xl border border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-zinc-950/60 p-4 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-800 dark:text-zinc-100">
+                      Kontrol Langsung AC ({activeMatchedProfile.brand})
+                    </span>
+                    <span className="text-[11px] font-mono font-semibold text-slate-500 dark:text-zinc-400">
+                      {controlState.power ? 'Power ON' : 'Standby'} · {controlState.temp}°C
+                    </span>
+                  </div>
+
+                  {/* Row 1: Power ON/OFF & Temperature 16-30°C */}
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                    <button
+                      type="button"
+                      disabled={!activeNodeId || isSendingSignal}
+                      onClick={() => {
+                        const nextPower = !controlState.power;
+                        void handleDispatchLiveControl(
+                          { power: nextPower },
+                          nextPower ? 'Power ON' : 'Power OFF'
+                        );
+                      }}
+                      className={`sm:col-span-4 h-12 inline-flex items-center justify-center gap-2 rounded-2xl px-4 text-xs sm:text-sm font-bold transition-all disabled:opacity-45 ${
+                        controlState.power
+                          ? 'bg-emerald-500 text-zinc-950 shadow-sm shadow-emerald-500/25 hover:bg-emerald-400'
+                          : 'bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200'
+                      }`}
+                    >
+                      <Power className="w-4 h-4" />
+                      <span>{controlState.power ? 'Power ON' : 'Power OFF'}</span>
+                    </button>
+
+                    <div className="sm:col-span-8 flex items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-1.5">
+                      <button
+                        type="button"
+                        aria-label="Turunkan suhu"
+                        disabled={
+                          !activeNodeId ||
+                          isSendingSignal ||
+                          controlState.temp <= MIN_AC_TEMP
+                        }
+                        onClick={() => {
+                          const nextTemp = Math.max(
+                            MIN_AC_TEMP,
+                            controlState.temp - 1
+                          );
+                          void handleDispatchLiveControl(
+                            { temp: nextTemp, power: true },
+                            `Suhu ${nextTemp}°C`
+                          );
+                        }}
+                        className="w-9 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40"
+                      >
+                        <Minus className="w-4 h-4" />
+                      </button>
+
+                      <div className="text-center">
+                        <span className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-zinc-50">
+                          {controlState.temp}°C
+                        </span>
+                        <span className="block text-[10px] font-mono text-slate-400">
+                          Rentang {MIN_AC_TEMP}°C – {MAX_AC_TEMP}°C
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-label="Naikkan suhu"
+                        disabled={
+                          !activeNodeId ||
+                          isSendingSignal ||
+                          controlState.temp >= MAX_AC_TEMP
+                        }
+                        onClick={() => {
+                          const nextTemp = Math.min(
+                            MAX_AC_TEMP,
+                            controlState.temp + 1
+                          );
+                          void handleDispatchLiveControl(
+                            { temp: nextTemp, power: true },
+                            `Suhu ${nextTemp}°C`
+                          );
+                        }}
+                        className="w-9 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Row 2: Mode AC (Cool, Dry, Fan, Auto) */}
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-zinc-400">
+                      Mode Pendinginan
+                    </span>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {(
+                        [
+                          { id: 'cool', label: 'Cool', icon: Snowflake },
+                          { id: 'dry', label: 'Dry', icon: Droplets },
+                          { id: 'fan', label: 'Fan', icon: Fan },
+                          { id: 'auto', label: 'Auto', icon: Sparkles },
+                        ] as {
+                          id: ACMode;
+                          label: string;
+                          icon: React.ComponentType<{ className?: string }>;
+                        }[]
+                      ).map((m) => {
+                        const Icon = m.icon;
+                        const active = controlState.mode === m.id;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={!activeNodeId || isSendingSignal}
+                            onClick={() =>
+                              void handleDispatchLiveControl(
+                                { mode: m.id, power: true },
+                                `Mode ${m.label}`
+                              )
+                            }
+                            className={`h-9 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors disabled:opacity-45 ${
+                              active
+                                ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300'
+                            }`}
+                          >
+                            <Icon className="w-3.5 h-3.5" />
+                            <span>{m.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Row 3: Fan Speed (Auto, Low, Med, High) & Swing */}
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                    <div className="sm:col-span-8 space-y-1.5">
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-zinc-400 flex items-center gap-1">
+                        <Wind className="w-3.5 h-3.5 text-sky-500" />
+                        <span>Kecepatan Kipas</span>
+                      </span>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {(
+                          [
+                            { id: 'auto', label: 'Auto' },
+                            { id: 'low', label: 'Low' },
+                            { id: 'med', label: 'Med' },
+                            { id: 'high', label: 'High' },
+                          ] as { id: FanSpeed; label: string }[]
+                        ).map((f) => {
+                          const active = controlState.fan === f.id;
+                          return (
+                            <button
+                              key={f.id}
+                              type="button"
+                              disabled={!activeNodeId || isSendingSignal}
+                              onClick={() =>
+                                void handleDispatchLiveControl(
+                                  { fan: f.id, power: true },
+                                  `Kipas ${f.label}`
+                                )
+                              }
+                              className={`h-9 rounded-xl border text-xs font-bold transition-colors disabled:opacity-45 ${
+                                active
+                                  ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                  : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300'
+                              }`}
+                            >
+                              {f.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="sm:col-span-4 space-y-1.5">
+                      <span className="text-[11px] font-semibold text-slate-600 dark:text-zinc-400 flex items-center gap-1">
+                        <ArrowUpDown className="w-3.5 h-3.5 text-sky-500" />
+                        <span>Swing</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!activeNodeId || isSendingSignal}
+                        onClick={() => {
+                          const nextSwing = !controlState.swing;
+                          void handleDispatchLiveControl(
+                            { swing: nextSwing, power: true },
+                            nextSwing ? 'Swing ON' : 'Swing OFF'
+                          );
+                        }}
+                        className={`w-full h-9 rounded-xl border text-xs font-bold transition-colors disabled:opacity-45 ${
+                          controlState.swing
+                            ? 'border-sky-500 bg-sky-500 text-white'
+                            : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300'
+                        }`}
+                      >
+                        {controlState.swing ? 'Swing ON' : 'Swing OFF'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {controlFeedback && (
+                    <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 text-center pt-1">
+                      {controlFeedback}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Save & Build Full AC Controller Form */}
+              <form
+                onSubmit={handleSaveAndBuildController}
+                className="space-y-3 pt-2 border-t border-slate-100 dark:border-zinc-800"
+              >
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="input-scanned-ac-name"
+                    className="block text-xs font-bold text-slate-700 dark:text-zinc-300"
+                  >
+                    Nama Kontrol AC
+                  </label>
+                  <input
+                    id="input-scanned-ac-name"
+                    type="text"
+                    value={applianceName}
+                    onChange={(e) => {
+                      setCustomApplianceName(e.target.value);
+                      setNameError('');
+                    }}
+                    placeholder="Contoh: AC Kamar Utama"
+                    className="w-full h-11 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3.5 text-sm text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {ROOM_NAME_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setCustomApplianceName(preset);
+                          setNameError('');
+                        }}
+                        className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100/80 dark:bg-zinc-800/70 hover:border-emerald-500/40 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-zinc-300"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  {nameError && (
+                    <p className="text-xs text-rose-500 font-medium">
+                      {nameError}
+                    </p>
+                  )}
+                </div>
+
+                {samePinCollision && (
+                  <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                    <p>
+                      Tipe sinyal ini juga digunakan oleh{' '}
+                      <strong>{samePinCollision.name}</strong>
+                    </p>
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row items-center gap-2.5 pt-1">
+                  <button
+                    type="submit"
+                    className="w-full sm:flex-1 h-11 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs sm:text-sm font-bold shadow-md shadow-emerald-500/20 transition-colors"
+                  >
+                    Simpan &amp; Buat Kontrol AC
+                  </button>
+
+                  {primaryAppliance && onApplyDynamicProtocol && (
+                    <button
+                      type="button"
+                      disabled={!activeNodeId || isApplyingExisting}
+                      onClick={() => void handleApplyToExistingAppliance()}
+                      className="w-full sm:w-auto h-11 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:border-sky-500/50 px-4 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors whitespace-nowrap"
+                    >
+                      {isApplyingExisting
+                        ? 'Memperbarui...'
+                        : `Gunakan pada ${primaryAppliance.name}`}
+                    </button>
+                  )}
+                </div>
+              </form>
+            </>
+          )}
+        </section>
+      </div>
+
+      {/* STATUS PERINTAH TERAKHIR */}
       <section className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-4 sm:p-5 space-y-3 shadow-sm">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Clock className="w-4 h-4 text-sky-500" />
             <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-50">
-              Antrean Perintah
+              Status Perintah Terakhir
             </h2>
-            <span className="rounded-lg bg-slate-100 dark:bg-zinc-800 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:text-zinc-300">
-              device_commands
-            </span>
           </div>
-          <span className="text-[11px] font-mono text-slate-500 dark:text-zinc-400">
-            Poll 3 dtk
+          <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+            Otomatis diperbarui
           </span>
         </div>
 
         {recentScannerCommands.length === 0 ? (
           <p className="text-xs text-slate-500 dark:text-zinc-400">
-            Belum ada antrean
+            Belum ada perintah yang dikirim
           </p>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1355,15 +1123,14 @@ export function AutomaticScannerWizard({
               >
                 <div className="min-w-0">
                   <p className="font-semibold text-slate-800 dark:text-zinc-100 truncate">
-                    {cmd.actionSummary}
+                    {formatFriendlyCommandSummary(cmd.actionSummary)}
                   </p>
-                  <p className="text-[11px] font-mono text-slate-500 dark:text-zinc-400 truncate">
-                    {cmd.payload?.protocol || 'IR'} ·{' '}
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
                     {formatTimeHHMMSS(cmd.createdAt)}
                   </p>
                 </div>
                 <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase shrink-0 ${
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold shrink-0 ${
                     cmd.status === 'executed'
                       ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25'
                       : cmd.status === 'pending'
@@ -1371,191 +1138,17 @@ export function AutomaticScannerWizard({
                       : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/25'
                   }`}
                 >
-                  {cmd.status}
+                  {cmd.status === 'executed'
+                    ? 'Terkirim'
+                    : cmd.status === 'pending'
+                    ? 'Menunggu'
+                    : 'Gagal'}
                 </span>
               </div>
             ))}
           </div>
         )}
       </section>
-
-      {/* POPUP MODAL: Simpan Profil Perangkat AC */}
-      {detectedProfile && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="modal-save-detected-ac"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4"
-        >
-          <section className="w-full max-w-md rounded-3xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-5 shadow-2xl">
-            <div className="flex flex-col items-center text-center space-y-2">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center justify-center shadow-sm">
-                <CheckCircle2 className="w-6 h-6" />
-              </div>
-
-              <div className="space-y-1">
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                  {detectedProfile.brand} · {detectedProfile.protocol} ·{' '}
-                  {detectedProfile.bits}-bit
-                </span>
-                <h2
-                  id="modal-save-detected-ac"
-                  className="text-lg font-bold text-slate-900 dark:text-zinc-50"
-                >
-                  Simpan AC Baru
-                </h2>
-              </div>
-            </div>
-
-            {/* Panel Uji Cepat */}
-            <div className="rounded-2xl border border-slate-200/80 dark:border-zinc-800/90 bg-slate-50/80 dark:bg-zinc-950/70 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-600 dark:text-zinc-400">
-                  Tes Cepat
-                </span>
-                <span className="font-mono font-bold text-slate-900 dark:text-zinc-100">
-                  {testTempState}°C
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  disabled={!activeNodeId || isSendingTest}
-                  onClick={() => {
-                    const next = !testPowerState;
-                    setTestPowerState(next);
-                    void handleFireTestCommand(
-                      next ? 'Power ON' : 'Power OFF',
-                      next,
-                      testTempState
-                    );
-                  }}
-                  className={`h-10 inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-bold transition-colors disabled:opacity-45 ${
-                    testPowerState
-                      ? 'bg-emerald-500 text-zinc-950 shadow-xs'
-                      : 'bg-slate-200 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200'
-                  }`}
-                >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>{testPowerState ? 'ON' : 'OFF'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!activeNodeId || isSendingTest}
-                  onClick={() => {
-                    const next = Math.max(17, testTempState - 1);
-                    setTestTempState(next);
-                    setTestPowerState(true);
-                    void handleFireTestCommand(`Suhu ${next}°C`, true, next);
-                  }}
-                  className="h-10 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-sky-500/50 px-2.5 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
-                >
-                  - 1°C
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!activeNodeId || isSendingTest}
-                  onClick={() => {
-                    const next = Math.min(30, testTempState + 1);
-                    setTestTempState(next);
-                    setTestPowerState(true);
-                    void handleFireTestCommand(`Suhu ${next}°C`, true, next);
-                  }}
-                  className="h-10 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-sky-500/50 px-2.5 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
-                >
-                  + 1°C
-                </button>
-              </div>
-
-              {testFeedback && (
-                <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 text-center pt-0.5">
-                  {testFeedback}
-                </p>
-              )}
-            </div>
-
-            {samePinCollision && (
-              <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200">
-                <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
-                <p>
-                  Duplikat protokol dengan <strong>{samePinCollision.name}</strong>
-                </p>
-              </div>
-            )}
-
-            <form onSubmit={handleSubmitNewAppliance} className="space-y-4">
-              <div className="space-y-2">
-                <label
-                  htmlFor="new-appliance-name"
-                  className="block text-xs font-bold text-slate-700 dark:text-zinc-300"
-                >
-                  Nama Perangkat AC
-                </label>
-                <input
-                  id="new-appliance-name"
-                  type="text"
-                  value={applianceName}
-                  onChange={(e) => {
-                    setApplianceName(e.target.value);
-                    if (nameError) setNameError('');
-                  }}
-                  placeholder="Contoh: AC Kamar Utama"
-                  className="w-full h-11 rounded-xl border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-950 px-3.5 text-sm font-medium text-slate-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-
-                <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  {[
-                    `AC ${detectedProfile.brand} Kamar`,
-                    `AC ${detectedProfile.brand} Ruang Tamu`,
-                    `AC ${detectedProfile.brand} Kerja`,
-                  ].map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => {
-                        setApplianceName(preset);
-                        setNameError('');
-                      }}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                        applianceName === preset
-                          ? 'bg-sky-500 text-white'
-                          : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                      }`}
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-
-                {nameError && (
-                  <p className="text-xs font-medium text-rose-500">
-                    {nameError}
-                  </p>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setDetectedProfile(null)}
-                  className="h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:bg-slate-100 dark:hover:bg-zinc-800 px-4 text-xs sm:text-sm font-bold text-slate-700 dark:text-zinc-300 transition-colors"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  className="h-11 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-4 text-xs sm:text-sm font-bold transition-colors shadow-sm shadow-sky-500/20"
-                >
-                  Simpan AC
-                </button>
-              </div>
-            </form>
-          </section>
-        </div>
-      )}
     </div>
   );
 }

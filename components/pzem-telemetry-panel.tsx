@@ -79,24 +79,24 @@ export function PzemTelemetryPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-100">
-            Monitoring Listrik AC · PZEM-004T v4.0
+            Monitoring Listrik AC
           </h3>
           <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-            Sensor CT 100A · 6 Parameter Real-Time
+            Pemantauan Daya &amp; Pemakaian Listrik Real-Time
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
           {!online ? (
             <span className="text-rose-600 dark:text-rose-400 font-semibold">
-              Hub Terputus
+              Perangkat Terputus
             </span>
           ) : active ? (
             <span className={`${getToneTextClass(voltageStatus.tone)} font-semibold`}>
-              Sensor Aktif · {voltageStatus.label}
+              Pemantauan Aktif · {voltageStatus.label}
             </span>
           ) : (
-            <span>Menunggu pembacaan PZEM-004T</span>
+            <span>Menunggu data listrik dari perangkat</span>
           )}
 
           {onResetEnergy && active && (
@@ -130,7 +130,7 @@ export function PzemTelemetryPanel({
                 disabled={!online || isResettingEnergy}
                 onClick={() => setConfirmReset(true)}
                 className="h-7 inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-amber-500/50 hover:text-amber-600 dark:hover:text-amber-400 px-2.5 text-[11px] font-semibold text-slate-600 dark:text-zinc-300 disabled:opacity-40 transition-colors whitespace-nowrap"
-                title="Reset counter energi kumulatif kWh pada modul PZEM-004T ke 0"
+                title="Reset pencatatan pemakaian listrik kWh ke 0"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span>{isResettingEnergy ? 'Mengirim...' : 'Reset kWh'}</span>
@@ -167,11 +167,11 @@ export function PzemTelemetryPanel({
             </div>
           </div>
 
-          {/* 2. Arus (Current): hingga 100 A (CT Eksternal, 3 desimal presisi PZEM) */}
+          {/* 2. Arus Listrik */}
           <div className="bg-slate-50 dark:bg-zinc-950/95 p-3.5 sm:p-4 flex flex-col justify-between gap-2">
             <div className="flex items-center justify-between gap-1.5">
               <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
-                Arus CT
+                Arus Listrik
               </span>
               <Activity className="w-3.5 h-3.5 text-sky-500 shrink-0" />
             </div>

@@ -47,6 +47,7 @@ import {
   IR_PROTOCOL_CATALOG,
   DYNAMIC_IR_PROTOCOL_OPTIONS,
   getDynamicProtocolOption,
+  formatFriendlyDeviceName,
   type ESP32Node,
   type ACAppliance,
   type DeviceCommand,
@@ -296,7 +297,7 @@ export default function ThermoSyncApp() {
 
     const parentNode = esp32Nodes.find((n) => n.id === targetApp.esp32Id);
     if (!parentNode || !isEsp32Online(parentNode.lastSeen, nowMs)) {
-      showToast('error', `${parentNode?.name || 'Smart Hub'} sedang Offline.`);
+      showToast('error', `${formatFriendlyDeviceName(parentNode?.name)} sedang terputus.`);
       return;
     }
 
@@ -395,7 +396,7 @@ export default function ThermoSyncApp() {
           message:
             source === 'Remote Fisik'
               ? 'Sinkronisasi Remote'
-              : 'Terkirim ke ESP8266',
+              : 'Terkirim ke Perangkat',
         });
         setTimeout(() => {
           if (refreshBackendRef.current) void refreshBackendRef.current();
@@ -493,12 +494,12 @@ export default function ThermoSyncApp() {
         }
         showToast(
           'success',
-          `Perintah Reset kWh dikirim ke ${node.name}. Menunggu eksekusi ESP8266.`
+          `Perintah Reset kWh dikirim ke ${formatFriendlyDeviceName(node.name)}.`
         );
       } else {
         showToast(
           'error',
-          json?.error || 'Gagal mengirim perintah Reset kWh ke Supabase.'
+          json?.error || 'Gagal mengirim perintah Reset kWh.'
         );
       }
     } catch {
@@ -528,16 +529,72 @@ export default function ThermoSyncApp() {
         }
         showToast(
           'success',
-          'Mode Learning D6 diaktifkan. Arahkan remote AC ke sensor VS1838B.'
+          'Mode Scan Remote diaktifkan (30 detik). Arahkan remote AC ke perangkat.'
         );
         setTimeout(() => {
           if (refreshBackendRef.current) void refreshBackendRef.current();
         }, 3200);
       } else {
-        showToast('error', json?.error || 'Gagal mengaktifkan mode scan IR.');
+        showToast('error', json?.error || 'Gagal mengaktifkan mode scan remote.');
       }
     } catch {
-      showToast('error', 'Koneksi gagal saat mengirim perintah scan IR.');
+      showToast('error', 'Koneksi gagal saat mengirim perintah scan remote.');
+    }
+  };
+
+  const handleTriggerStopLearnIr = async (esp32Id: string) => {
+    const node = esp32Nodes.find((n) => n.id === esp32Id);
+    try {
+      const res = await fetch('/api/iot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'hardware_command',
+          esp32Id,
+          esp32Name: node?.name || esp32Id,
+          firmwareCommand: 'stop_learn_ir',
+        }),
+      });
+      const json = await res.json();
+      if (json?.ok && json.command) {
+        setCommands((prev) => [json.command, ...prev]);
+      }
+    } catch {
+      // Non-blocking stop notification
+    }
+  };
+
+  const handleTriggerReplayIr = async (esp32Id: string, rawData?: string) => {
+    const node = esp32Nodes.find((n) => n.id === esp32Id);
+    try {
+      const res = await fetch('/api/iot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'hardware_command',
+          esp32Id,
+          esp32Name: node?.name || esp32Id,
+          firmwareCommand: 'replay_ir',
+          rawData,
+        }),
+      });
+      const json = await res.json();
+      if (json?.ok) {
+        if (json.command) {
+          setCommands((prev) => [json.command, ...prev]);
+        }
+        showToast(
+          'success',
+          'Sinyal asli remote dipancarkan ulang ke AC.'
+        );
+        setTimeout(() => {
+          if (refreshBackendRef.current) void refreshBackendRef.current();
+        }, 3200);
+      } else {
+        showToast('error', json?.error || 'Gagal memancarkan ulang sinyal remote.');
+      }
+    } catch {
+      showToast('error', 'Koneksi gagal saat memancarkan ulang sinyal remote.');
     }
   };
 
@@ -561,16 +618,16 @@ export default function ThermoSyncApp() {
         }
         showToast(
           'success',
-          'Perintah test_ir dikirim ke ESP8266 (LED IR D2).'
+          'Sinyal tes dikirim ke perangkat.'
         );
         setTimeout(() => {
           if (refreshBackendRef.current) void refreshBackendRef.current();
         }, 3200);
       } else {
-        showToast('error', json?.error || 'Gagal mengirim perintah test_ir.');
+        showToast('error', json?.error || 'Gagal mengirim sinyal tes.');
       }
     } catch {
-      showToast('error', 'Koneksi gagal saat mengirim perintah test_ir.');
+      showToast('error', 'Koneksi gagal saat mengirim sinyal tes.');
     }
   };
 
@@ -613,16 +670,16 @@ export default function ThermoSyncApp() {
         }
         showToast(
           'success',
-          `Sinyal ${params.protocol} dikirim ke ${node?.name || params.esp32Id}.`
+          `Sinyal ${params.brand || params.protocol} dikirim ke ${formatFriendlyDeviceName(node?.name)}.`
         );
         setTimeout(() => {
           if (refreshBackendRef.current) void refreshBackendRef.current();
         }, 3200);
         return { ok: true };
       }
-      return { ok: false, error: json?.error || 'Gagal mengirim sinyal IR.' };
+      return { ok: false, error: json?.error || 'Gagal mengirim sinyal ke AC.' };
     } catch {
-      return { ok: false, error: 'Koneksi gagal saat mengirim sinyal IR.' };
+      return { ok: false, error: 'Koneksi gagal saat mengirim sinyal ke AC.' };
     }
   };
 
@@ -669,7 +726,7 @@ export default function ThermoSyncApp() {
           }
           showToast(
             'success',
-            `Protokol ${params.protocol} diterapkan pada ${targetApp.name} & dikirim ke ESP8266.`
+            `Pengaturan ${params.brand} diterapkan pada ${targetApp.name}.`
           );
           setTimeout(() => {
             if (refreshBackendRef.current) void refreshBackendRef.current();
@@ -700,8 +757,6 @@ export default function ThermoSyncApp() {
     });
   };
 
-
-
   const handleSaveScannedAppliance = (params: {
     esp32Id: string;
     name: string;
@@ -710,6 +765,7 @@ export default function ThermoSyncApp() {
     protocolBits: number;
     irTxPin: IrTxPin;
     tierMethod: string;
+    initialState?: ACState;
   }) => {
     const currentTs = nowMs + 1000;
     setNowMs(currentTs);
@@ -723,12 +779,12 @@ export default function ThermoSyncApp() {
       protocol: params.protocol,
       protocolBits: params.protocolBits,
       irTxPin: params.irTxPin,
-      state: {
+      state: params.initialState || {
         power: true,
-        temp: 23,
+        temp: 24,
         mode: 'cool',
         fan: 'auto',
-        swing: true,
+        swing: false,
       },
       lastUpdated: nowIso,
       lastSource: 'Scanner',
@@ -738,16 +794,14 @@ export default function ThermoSyncApp() {
     const scanCommand: DeviceCommand = {
       id: `cmd-scan-${currentTs}`,
       esp32Id: params.esp32Id,
-      esp32Name: parentHub?.name || 'Smart Hub',
+      esp32Name: parentHub?.name || 'Perangkat Utama',
       applianceId: newId,
       applianceName: params.name,
       source: 'Scanner',
       actionSummary: `${params.tierMethod}: ${params.protocol} (${params.protocolBits}-bit)`,
       payload: buildFullStatePayload(newAppliance, {}),
-      status: 'executed',
-      latencyMs: 290,
+      status: 'pending',
       createdAt: nowIso,
-      executedAt: nowIso,
     };
 
     setAppliances((prev) => [newAppliance, ...prev]);
@@ -759,7 +813,7 @@ export default function ThermoSyncApp() {
     });
     setSelectedApplianceId(newId);
     setActiveNav('controller');
-    showToast('success', `${params.name} berhasil disimpan.`);
+    showToast('success', `${params.name} berhasil disimpan dan siap dikontrol.`);
   };
 
   const handleRegenerateToken = (esp32Id: string) => {
@@ -847,47 +901,6 @@ export default function ThermoSyncApp() {
     if (target) {
       showToast('warning', `${target.name} dihapus.`);
     }
-  };
-
-  const handleAddApplianceManual = (params: {
-    name: string;
-    esp32Id: string;
-    brand?: string;
-    protocol: string;
-    protocolBits?: number;
-    irTxPin: IrTxPin;
-  }) => {
-    const currentTs = nowMs + 1000;
-    setNowMs(currentTs);
-    const matchedProto =
-      IR_PROTOCOL_CATALOG.find(
-        (p) =>
-          (!params.brand || p.brand === params.brand) &&
-          p.protocol === params.protocol
-      ) ||
-      IR_PROTOCOL_CATALOG.find((p) => p.protocol === params.protocol) ||
-      IR_PROTOCOL_CATALOG[0];
-    const newAppliance: ACAppliance = {
-      id: `ac-${currentTs}`,
-      esp32Id: params.esp32Id,
-      name: params.name,
-      brand: params.brand || matchedProto.brand,
-      protocol: matchedProto.protocol,
-      protocolBits: params.protocolBits || matchedProto.bits,
-      irTxPin: params.irTxPin,
-      state: {
-        power: false,
-        temp: 24,
-        mode: 'cool',
-        fan: 'auto',
-        swing: true,
-      },
-      lastUpdated: new Date(currentTs).toISOString(),
-      lastSource: 'Web',
-    };
-    setAppliances((prev) => [...prev, newAppliance]);
-    persistIotMutation({ action: 'upsert_appliance', appliance: newAppliance });
-    showToast('success', `${params.name} ditambahkan.`);
   };
 
   const handleUpdateAppliance = (
@@ -1160,12 +1173,11 @@ export default function ThermoSyncApp() {
                       </div>
                       <div className="space-y-1 max-w-md mx-auto">
                         <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-50">
-                          Belum Ada Perangkat ESP8266 Terdaftar
+                          Belum Ada Perangkat Terdaftar
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                          Database Supabase sudah aktif dan bersih. Tambahkan area
-                          perangkat ESP8266 Anda di menu Devices untuk mendapatkan
-                          token perangkat dan mulai memantau suhu serta mengontrol AC.
+                          Tambahkan area perangkat Anda di menu Devices untuk
+                          mulai memantau suhu ruangan serta mengontrol AC.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
@@ -1175,7 +1187,7 @@ export default function ThermoSyncApp() {
                           className="h-10 inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-4 text-xs font-bold shadow-xs"
                         >
                           <Plus className="w-4 h-4" />
-                          <span>Tambah Perangkat ESP8266</span>
+                          <span>Tambah Perangkat</span>
                         </button>
                       </div>
                     </div>
@@ -1186,12 +1198,12 @@ export default function ThermoSyncApp() {
                       </div>
                       <div className="space-y-1.5 max-w-md mx-auto">
                         <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-50">
-                          ESP8266 Sedang Offline
+                          Perangkat Sedang Terputus
                         </h2>
                         <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400 leading-relaxed">
                           Monitoring suhu, listrik AC, dan kontrol unit AC
-                          disembunyikan otomatis hingga ESP8266 kembali terhubung
-                          ke WiFi dan mengirim heartbeat.
+                          disembunyikan otomatis hingga perangkat kembali
+                          terhubung ke WiFi.
                         </p>
                       </div>
 
@@ -1203,7 +1215,7 @@ export default function ThermoSyncApp() {
                           >
                             <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
                             <span className="font-semibold text-slate-800 dark:text-zinc-100">
-                              {offNode.name.replace(/^Smart Hub\s*[—-]\s*/i, '')}
+                              {formatFriendlyDeviceName(offNode.name)}
                             </span>
                             <span aria-hidden="true" className="text-slate-300 dark:text-zinc-700">
                               ·
@@ -1272,7 +1284,7 @@ export default function ThermoSyncApp() {
                             <div className="min-w-0">
                               <div className="flex items-center gap-2.5">
                                 <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-50 truncate">
-                                  {node.name.replace(/^Smart Hub\s*[—-]\s*/i, '')}
+                                  {formatFriendlyDeviceName(node.name)}
                                 </h2>
                                 <span
                                   className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -1666,6 +1678,8 @@ export default function ThermoSyncApp() {
                   nowMs={nowMs}
                   onRefreshSync={handleRefreshLiveSync}
                   onTriggerLearnIr={handleTriggerLearnIr}
+                  onTriggerStopLearnIr={handleTriggerStopLearnIr}
+                  onTriggerReplayIr={handleTriggerReplayIr}
                   onTriggerTestIrHardware={handleTriggerTestIrHardware}
                   onSendTestIrSignal={handleSendTestIrSignal}
                   onApplyDynamicProtocol={handleApplyDynamicProtocol}
@@ -1691,7 +1705,6 @@ export default function ThermoSyncApp() {
                   onAddEsp32Node={handleAddEsp32Node}
                   onUpdateEsp32Node={handleUpdateEsp32Node}
                   onDeleteEsp32Node={handleDeleteEsp32Node}
-                  onAddApplianceManual={handleAddApplianceManual}
                   onUpdateAppliance={handleUpdateAppliance}
                   onDeleteAppliance={handleDeleteAppliance}
                 />

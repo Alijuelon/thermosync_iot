@@ -171,22 +171,30 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1B. Hardware Node Command (reset_energy / learn_ir / test_ir) for ESP8266 v2.8.1
+    // 1B. Hardware Node Command (reset_energy / learn_ir / stop_learn_ir / replay_ir / test_ir) for ESP8266 v3.1.0
     if (action === 'hardware_command') {
-      const { esp32Id, esp32Name, firmwareCommand } = body as {
+      const { esp32Id, esp32Name, firmwareCommand, rawData } = body as {
         esp32Id: string;
         esp32Name?: string;
-        firmwareCommand: 'reset_energy' | 'learn_ir' | 'test_ir';
+        firmwareCommand:
+          | 'reset_energy'
+          | 'learn_ir'
+          | 'stop_learn_ir'
+          | 'replay_ir'
+          | 'test_ir';
+        rawData?: string;
       };
 
       if (
         !esp32Id ||
         (firmwareCommand !== 'reset_energy' &&
           firmwareCommand !== 'learn_ir' &&
+          firmwareCommand !== 'stop_learn_ir' &&
+          firmwareCommand !== 'replay_ir' &&
           firmwareCommand !== 'test_ir')
       ) {
         return NextResponse.json(
-          { error: 'Perintah hardware tidak valid' },
+          { error: 'Perintah perangkat tidak valid' },
           { status: 400 }
         );
       }
@@ -199,17 +207,21 @@ export async function POST(req: NextRequest) {
         applianceId: '',
         applianceName:
           firmwareCommand === 'reset_energy'
-            ? 'PZEM-004T v4.0'
-            : firmwareCommand === 'test_ir'
-            ? 'IR Transmitter D2'
-            : 'IR Receiver D6',
+            ? 'Monitoring Listrik AC'
+            : firmwareCommand === 'test_ir' || firmwareCommand === 'replay_ir'
+            ? 'Pemancar Sinyal AC'
+            : 'Sensor Remote AC',
         source: firmwareCommand === 'reset_energy' ? 'Web' : 'Scanner',
         actionSummary:
           firmwareCommand === 'reset_energy'
-            ? 'Reset Energi Kumulatif (kWh -> 0)'
+            ? 'Reset Pemakaian Listrik (kWh)'
             : firmwareCommand === 'test_ir'
-            ? 'Kirim Sinyal Uji IR Langsung (D2)'
-            : 'Aktifkan Mode Learning IR (D6)',
+            ? 'Tes Sinyal ke AC'
+            : firmwareCommand === 'replay_ir'
+            ? 'Pancar Ulang Sinyal Remote'
+            : firmwareCommand === 'stop_learn_ir'
+            ? 'Hentikan Scan Remote'
+            : 'Scan Sinyal Remote',
         payload: {
           power: true,
           temp: 24,
@@ -221,6 +233,7 @@ export async function POST(req: NextRequest) {
           freqKhz: 38,
           gpioTx: 23,
           iracClass: 'IRac',
+          ...(rawData ? { raw_data: rawData } : {}),
         },
         status: 'pending',
         createdAt: nowIso,
@@ -270,7 +283,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const safeTemp = Math.min(30, Math.max(17, Math.round(temp)));
+      const safeTemp = Math.min(30, Math.max(16, Math.round(temp)));
       const nowIso = new Date().toISOString();
       const command: DeviceCommand = {
         id: `cmd-test-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
