@@ -93,6 +93,9 @@ export function DevicesManagement({
   const [confirmDeleteHubId, setConfirmDeleteHubId] = useState<string | null>(
     null
   );
+  const [confirmDeleteApplianceId, setConfirmDeleteApplianceId] = useState<
+    string | null
+  >(null);
   const [firmwareModalNode, setFirmwareModalNode] = useState<ESP32Node | null>(
     null
   );
@@ -335,6 +338,19 @@ export function DevicesManagement({
 
                   <button
                     type="button"
+                    onClick={() => {
+                      setFirmwareTab('cpp');
+                      setFirmwareModalNode(node);
+                    }}
+                    className="h-8 inline-flex items-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 text-xs font-semibold text-sky-700 dark:text-sky-300"
+                    title="Lihat Kode Firmware ESP8266 (.ino)"
+                  >
+                    <Code className="w-3.5 h-3.5" />
+                    <span>Firmware (.ino)</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => openEditHubModal(node)}
                     className="h-8 inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-2.5 text-xs font-semibold text-slate-700 dark:text-zinc-200"
                     title="Ubah Nama Area"
@@ -425,7 +441,9 @@ export function DevicesManagement({
                             Suhu &amp; Daya Listrik
                           </span>
                           <span className="text-xs font-mono font-semibold text-slate-900 dark:text-zinc-100 truncate">
-                            {node.temperature.toFixed(1)}°C · {Math.round(node.humidity)}%
+                            {node.temperature > 0 || node.humidity > 0
+                              ? `${node.temperature.toFixed(1)}°C · ${Math.round(node.humidity)}%`
+                              : 'Menunggu sensor'}
                             {node.pzem && node.pzem.voltage !== null && node.pzem.power !== null
                               ? ` · ${node.pzem.voltage.toFixed(1)}V · ${node.pzem.power.toFixed(1)}W`
                               : ''}
@@ -451,6 +469,8 @@ export function DevicesManagement({
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         {hubAppliances.map((app) => {
                           const chInfo = getIrChannelInfo(app.irTxPin);
+                          const isConfirmingDeleteAc =
+                            confirmDeleteApplianceId === app.id;
                           return (
                             <div
                               key={app.id}
@@ -471,33 +491,64 @@ export function DevicesManagement({
                                 </span>
                               </div>
 
-                              <div className="flex items-center justify-between pt-2.5 border-t border-slate-200/70 dark:border-zinc-800/80">
-                                <span className="text-xs font-semibold text-slate-600 dark:text-zinc-300">
-                                  {app.state.power ? 'Menyala' : 'Mati'} ·{' '}
-                                  {app.state.temp}°C · Mode{' '}
-                                  {app.state.mode.toUpperCase()}
-                                </span>
-
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditApplianceModal(app)}
-                                    className="h-8 inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs font-semibold text-slate-700 dark:text-zinc-200"
-                                  >
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                    <span>Edit</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => onDeleteAppliance(app.id)}
-                                    aria-label={`Hapus ${app.name}`}
-                                    className="h-8 inline-flex items-center gap-1 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 text-xs font-semibold text-rose-600 dark:text-rose-400"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                    <span>Hapus</span>
-                                  </button>
+                              {isConfirmingDeleteAc ? (
+                                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-rose-800 dark:text-rose-200 font-semibold">
+                                    Hapus <strong>{app.name}</strong>?
+                                  </span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onDeleteAppliance(app.id);
+                                        setConfirmDeleteApplianceId(null);
+                                      }}
+                                      className="h-7 rounded-lg bg-rose-600 hover:bg-rose-500 text-white px-2.5 font-bold"
+                                    >
+                                      Ya, Hapus
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmDeleteApplianceId(null)
+                                      }
+                                      className="h-7 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 font-medium"
+                                    >
+                                      Batal
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
+                              ) : (
+                                <div className="flex items-center justify-between pt-2.5 border-t border-slate-200/70 dark:border-zinc-800/80">
+                                  <span className="text-xs font-semibold text-slate-600 dark:text-zinc-300">
+                                    {app.state.power ? 'Menyala' : 'Mati'} ·{' '}
+                                    {app.state.temp}°C · Mode{' '}
+                                    {app.state.mode.toUpperCase()}
+                                  </span>
+
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditApplianceModal(app)}
+                                      className="h-8 inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 text-xs font-semibold text-slate-700 dark:text-zinc-200"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                      <span>Edit</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setConfirmDeleteApplianceId(app.id)
+                                      }
+                                      aria-label={`Hapus ${app.name}`}
+                                      className="h-8 inline-flex items-center gap-1 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 text-xs font-semibold text-rose-600 dark:text-rose-400"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Hapus</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           );
                         })}

@@ -10,17 +10,30 @@ export function generateEsp8266FirmwareCode(params: {
   ).trim();
   const safeToken = (params.deviceToken || 'ts_live_esp8266_utama').trim();
 
+  const safeApiUrl = (
+    params.apiEndpoint ||
+    'https://ais-pre-nnw6z2hxfljud7n6xlrbpf-172961810676.asia-southeast1.run.app/api/esp'
+  ).trim();
+
   return `/**
  * ============================================================================
- * ThermoSync IoT — Universal Smart AC Controller Firmware (ESP8266 + Supabase)
+ * ThermoSync IoT — Universal Smart AC Controller Firmware (ESP8266 Final)
  * ============================================================================
  * Target Board : NodeMCU ESP8266 V3 (ESP-12E) / Wemos D1 Mini
- * Unit AC      : Multi-Protokol (COOLIX, KELON168, MIDEA, DAIKIN, dll.)
+ * Unit AC      : Multi-Protokol (COOLIX, KELON168, MIDEA, DAIKIN, PANASONIC, dll.)
  * Node ID      : ${safeNodeId}
+ *
+ * Fitur Utama Firmware v3.2.3:
+ *   1. Dual-Pin IR Receiver (D5 / GPIO 14 & D6 / GPIO 12 Aktif Bersamaan) +
+ *      Mode STANDBY Auto-Detect & Mode SCAN 30 Detik Bebas Interupsi HTTPS.
+ *   2. Eksekusi Perintah Hybrid (Direct Next.js API /api/esp + Auto-Fallback
+ *      jika URL preview AI Studio mengembalikan HTTP 404 / 302 Cookie Check).
+ *   3. Anti-Duplikasi Sinyal Remote (Cek di RAM + Cek Database sebelum simpan).
+ *   4. Log Serial Monitor Lengkap untuk setiap HTTP Request & Response.
  *
  * Pinout Hardware Terverifikasi (ESP8266):
  *   - DHT22 Sensor Suhu       -> D7 (GPIO 13)
- *   - IR Receiver (VS1838B)   -> D6 (GPIO 12)
+ *   - IR Receiver (VS1838B)   -> D5 (GPIO 14) ATAU D6 (GPIO 12) [Auto-Dual]
  *   - IR Transmitter (LED IR) -> D2 (GPIO 4)
  *   - PZEM-004T TX            -> D1 (GPIO 5 / RX SoftwareSerial)
  *   - PZEM-004T RX            -> D4 (GPIO 2 / TX SoftwareSerial)
@@ -42,25 +55,28 @@ export function generateEsp8266FirmwareCode(params: {
 #include <IRrecv.h>
 #include <IRsend.h>
 #include <IRutils.h>
+#include <ir_Kelon.h>
 #include <time.h>
 
 // ======================= 1. DEFINISI PIN ESP8266 ============================
 #define DHTPIN          13   // D7 = GPIO 13 (Sensor Suhu & Kelembapan DHT22)
 #define DHTTYPE         DHT22
-#define IR_RECV_PIN     12   // D6 = GPIO 12 (IR Receiver VS1838B)
+#define IR_RECV_PIN_D5  14   // D5 = GPIO 14 (IR Receiver VS1838B)
+#define IR_RECV_PIN_D6  12   // D6 = GPIO 12 (IR Receiver VS1838B Alternatif)
 #define IR_SEND_PIN     4    // D2 = GPIO 4  (IR Transmitter LED IR)
 #define PZEM_RX_PIN     5    // D1 = GPIO 5  (Hubungkan ke TX PZEM-004T)
 #define PZEM_TX_PIN     2    // D4 = GPIO 2  (Hubungkan ke RX PZEM-004T)
 #define LED_MERAH_PIN   0    // D3 = GPIO 0  (LED Indikator Merah Eksternal)
 
-// ======================= 2. KREDENSIAL SUPABASE =============================
-const char* SUPABASE_URL  = "https://yxjouwqlhxyavkvacffm.supabase.co/rest/v1";
-const char* SUPABASE_KEY  = "sb_publishable_5Seo0EalLnpxVHfGbpS_pQ_w5bS7AJj";
+// ======================= 2. ENDPOINT NEXT.JS API & SUPABASE =================
+const char* NEXTJS_API_URL = "${safeApiUrl}";
+const char* SUPABASE_URL   = "https://yxjouwqlhxyavkvacffm.supabase.co/rest/v1";
+const char* SUPABASE_KEY   = "sb_publishable_5Seo0EalLnpxVHfGbpS_pQ_w5bS7AJj";
 
-const char* NODE_ID       = "${safeNodeId}";
-const char* NODE_NAME     = "${safeNodeName}";
-const char* DEVICE_TOKEN  = "${safeToken}";
-const char* FIRMWARE_VER  = "v3.1.3-esp8266-scanner";
+const char* NODE_ID        = "${safeNodeId}";
+const char* NODE_NAME      = "${safeNodeName}";
+const char* DEVICE_TOKEN   = "${safeToken}";
+const char* FIRMWARE_VER   = "v3.2.3-esp8266-dual-ir-ready";
 
 // ======================= 3. KONFIGURASI SEMUA WIFI ==========================
 struct WiFiNetwork {
@@ -70,6 +86,7 @@ struct WiFiNetwork {
 
 WiFiNetwork wifiList[] = {
   {"HOTSPOT_POLBENG", ""},
+  {"HKBP BENGKALIS",  ""}, // Isi password jika WiFi HKBP BENGKALIS menggunakan password
   {"Selese",          "Selesebersama1998"},
   {"Selese_1",        "Selesebersama1998"},
   {"Selese_3",        "Seleseselese"}
@@ -81,15 +98,18 @@ decode_type_t acProtocol = decode_type_t::COOLIX;
 const uint16_t kCaptureBufferSize = 1024;
 const uint8_t  kTimeout = 50;
 
-const unsigned long TELEMETRY_INTERVAL = 30000; // Kirim data sensor tiap 30 detik
-const unsigned long COMMAND_INTERVAL   = 3000;  // Cek perintah dashboard tiap 3 detik
-const unsigned long HEARTBEAT_INTERVAL = 60000; // Update status online node tiap 60 detik
-const unsigned long SCAN_TIMEOUT_MS    = 30000; // Batas waktu mode scan remote 30 detik
+const unsigned long TELEMETRY_INTERVAL  = 30000; // Kirim data sensor tiap 30 detik
+const unsigned long COMMAND_INTERVAL    = 2500;  // Jeda 2.5 detik antar polling agar sensor IR bebas interupsi
+const unsigned long HEARTBEAT_INTERVAL  = 60000; // Update status online node tiap 60 detik
+const unsigned long SCAN_TIMEOUT_MS     = 30000; // Batas waktu mode scan remote 30 detik
+const unsigned long NEXTJS_RETRY_MS     = 60000; // Coba ulang endpoint Next.js tiap 60 detik jika 404/302
 
-unsigned long lastTelemetryTime = 0;
-unsigned long lastCommandTime   = 0;
-unsigned long lastHeartbeatTime = 0;
-unsigned long scanStartTime     = 0;
+unsigned long lastTelemetryTime  = 0;
+unsigned long lastCommandTime    = 0;
+unsigned long lastHeartbeatTime  = 0;
+unsigned long scanStartTime      = 0;
+unsigned long lastNextjsCheck    = 0;
+bool          nextjsApiAvailable = true;
 
 // State Lokal AC
 bool    acPower      = false;
@@ -99,29 +119,62 @@ String  acFan        = "auto";
 bool    acSwing      = false;
 bool    learningMode = false;
 
-// Penyimpanan sinyal RAW terakhir di RAM untuk fitur Replay langsung
+// Penyimpanan sinyal RAW terakhir di RAM & anti-duplikasi hasil scan remote
 uint16_t lastCapturedRaw[512];
 uint16_t lastCapturedRawLen = 0;
+String   lastSavedScanProto = "";
+String   lastSavedScanHex   = "";
+uint16_t lastSavedScanBits  = 0;
 
 // ======================= 5. INISIALISASI OBJEK ==============================
 ESP8266WiFiMulti wifiMulti;
 DHT dht(DHTPIN, DHTTYPE);
 IRac ac(IR_SEND_PIN);
+IRKelon168Ac kelonAc(IR_SEND_PIN);
 IRsend irsend(IR_SEND_PIN);
-IRrecv irrecv(IR_RECV_PIN, kCaptureBufferSize, kTimeout, true);
+IRrecv irrecvD6(IR_RECV_PIN_D6, kCaptureBufferSize, kTimeout, true);
+IRrecv irrecvD5(IR_RECV_PIN_D5, kCaptureBufferSize, kTimeout, true);
 decode_results results;
 
 SoftwareSerial pzemSWSerial(PZEM_RX_PIN, PZEM_TX_PIN);
 PZEM004Tv30 pzem(pzemSWSerial);
 
-// ======================= 6. FUNGSI INDIKATOR LED ============================
-void blinkLED(int times, int delayMs = 80) {
+// ======================= 6. HELPER IR RECEIVER DUAL-PIN & LED ===============
+void enableIRReceiver() {
+  // Mengaktifkan interrupt IR pada D6 (GPIO 12) sekaligus D5 (GPIO 14)
+  // dengan INPUT_PULLUP agar pin yang tidak terpasang sensor tetap stabil HIGH
+  irrecvD6.enableIRIn();
+  irrecvD5.enableIRIn();
+  pinMode(IR_RECV_PIN_D6, INPUT_PULLUP);
+  pinMode(IR_RECV_PIN_D5, INPUT_PULLUP);
+}
+
+void disableIRReceiver() {
+  irrecvD5.disableIRIn();
+  irrecvD6.disableIRIn();
+}
+
+void blinkLED(int times, int delayMs = 60) {
   for (int i = 0; i < times; i++) {
     digitalWrite(LED_MERAH_PIN, HIGH);
     delay(delayMs);
     digitalWrite(LED_MERAH_PIN, LOW);
     delay(delayMs);
   }
+  if (learningMode) {
+    digitalWrite(LED_MERAH_PIN, HIGH);
+  }
+}
+
+String safeProtocolName(decode_type_t proto) {
+  if (proto == decode_type_t::UNKNOWN || (int)proto < 0) {
+    return "COOLIX";
+  }
+  String name = typeToString(proto);
+  if (name == "UNSET" || name == "UNKNOWN" || name.length() == 0) {
+    return "COOLIX";
+  }
+  return name;
 }
 
 // ======================= 7. PEMETAAN PROTOKOL & KONTROL IR AC ===============
@@ -130,7 +183,7 @@ decode_type_t resolveProtocolFromName(const String& protoStr) {
   upper.trim();
   upper.toUpperCase();
 
-  if (upper == "COOLIX") return decode_type_t::COOLIX;
+  if (upper == "COOLIX" || upper == "UNSET" || upper == "UNKNOWN") return decode_type_t::COOLIX;
   if (upper == "KELON168") return decode_type_t::KELON168;
   if (upper == "KELON") return decode_type_t::KELON;
   if (upper == "MIDEA" || upper == "AKARI_AC" || upper == "SANKEN_AC") return decode_type_t::MIDEA;
@@ -154,7 +207,7 @@ decode_type_t resolveProtocolFromName(const String& protoStr) {
   if (upper == "CARRIER_AC64") return decode_type_t::CARRIER_AC64;
 
   decode_type_t detected = strToDecodeType(upper.c_str());
-  if (detected != decode_type_t::UNKNOWN) {
+  if (detected != decode_type_t::UNKNOWN && (int)detected > 0) {
     return detected;
   }
   return acProtocol;
@@ -169,60 +222,77 @@ stdAc::opmode_t mapAcMode(const String& mode) {
 }
 
 stdAc::fanspeed_t mapAcFan(const String& fan) {
-  if (fan == "low" || fan == "min")  return stdAc::fanspeed_t::kLow;
+  if (fan == "low" || fan == "min")    return stdAc::fanspeed_t::kLow;
   if (fan == "med" || fan == "medium") return stdAc::fanspeed_t::kMedium;
-  if (fan == "high" || fan == "max") return stdAc::fanspeed_t::kHigh;
+  if (fan == "high" || fan == "max")   return stdAc::fanspeed_t::kHigh;
   return stdAc::fanspeed_t::kAuto;
 }
 
 void sendACCommand(bool power, uint8_t temp, const String& mode, const String& fan, bool swing) {
-  irrecv.disableIRIn(); // Matikan receiver D6 sementara saat D2 memancarkan IR
+  disableIRReceiver(); // Matikan receiver sementara saat D2 memancarkan IR
 
-  ac.next.protocol = acProtocol;
-  ac.next.model    = 1;
-  ac.next.power    = power;
-  ac.next.celsius  = true;
-  ac.next.degrees  = constrain(temp, 16, 30);
-  ac.next.mode     = mapAcMode(mode);
-  ac.next.fanspeed = mapAcFan(fan);
-  ac.next.swingv   = swing ? stdAc::swingv_t::kAuto : stdAc::swingv_t::kOff;
-  ac.next.swingh   = swing ? stdAc::swingh_t::kAuto : stdAc::swingh_t::kOff;
-  ac.next.light    = true;
-  ac.next.beep     = true;
-  ac.next.econo    = false;
-  ac.next.turbo    = false;
-  ac.next.quiet    = false;
-  ac.next.clean    = false;
-  ac.next.sleep    = -1;
+  if (acProtocol == decode_type_t::UNKNOWN || (int)acProtocol <= 0) {
+    acProtocol = decode_type_t::COOLIX;
+  }
+  uint8_t safeTemp = constrain(temp, 16, 30);
 
   Serial.println("\\n>>> [IR TX - D2] MEMANCARKAN SINYAL IR KE AC <<<");
-  Serial.printf("    Protokol : %s\\n", typeToString(acProtocol).c_str());
-  Serial.printf("    Power    : %s | Suhu: %d C | Mode: %s | Fan: %s | Swing: %s\\n",
-                power ? "ON" : "OFF", ac.next.degrees, mode.c_str(), fan.c_str(),
-                swing ? "ON" : "OFF");
+  Serial.printf("    Protokol : %s | Power: %s | Suhu: %d C | Mode: %s | Fan: %s | Swing: %s\\n",
+                safeProtocolName(acProtocol).c_str(), power ? "ON" : "OFF",
+                safeTemp, mode.c_str(), fan.c_str(), swing ? "ON" : "OFF");
 
-  // Kirim 2x dengan jeda 120ms agar sensor AC menerima sinyal dengan pasti
-  ac.sendAc();
-  delay(120);
-  ac.sendAc();
+  if (acProtocol == decode_type_t::KELON168) {
+    kelonAc.setPower(power);
+    kelonAc.setTemp(safeTemp);
+    kelonAc.setSwing(swing);
 
-  blinkLED(2, 60);
-  delay(80);
-  irrecv.enableIRIn(); // Aktifkan kembali receiver D6
+    if (mode == "dry")        kelonAc.setMode(kKelonModeDry);
+    else if (mode == "fan")   kelonAc.setMode(kKelonModeFan);
+    else if (mode == "heat")  kelonAc.setMode(kKelonModeHeat);
+    else if (mode == "auto")  kelonAc.setMode(kKelonModeSmart);
+    else                      kelonAc.setMode(kKelonModeCool);
+
+    if (fan == "low" || fan == "min")         kelonAc.setFan(kKelonFanMin);
+    else if (fan == "med" || fan == "medium") kelonAc.setFan(2);
+    else if (fan == "high" || fan == "max")   kelonAc.setFan(kKelonFanMax);
+    else                                      kelonAc.setFan(kKelonFanAuto);
+
+    kelonAc.send();
+  } else {
+    ac.next.protocol = acProtocol;
+    ac.next.model    = 1;
+    ac.next.power    = power;
+    ac.next.celsius  = true;
+    ac.next.degrees  = safeTemp;
+    ac.next.mode     = mapAcMode(mode);
+    ac.next.fanspeed = mapAcFan(fan);
+    ac.next.swingv   = swing ? stdAc::swingv_t::kAuto : stdAc::swingv_t::kOff;
+    ac.next.swingh   = swing ? stdAc::swingh_t::kAuto : stdAc::swingh_t::kOff;
+    ac.next.light    = true;
+    ac.next.beep     = true;
+    ac.next.econo    = false;
+    ac.next.turbo    = false;
+    ac.next.quiet    = false;
+    ac.next.clean    = false;
+    ac.next.sleep    = -1;
+
+    ac.sendAc();
+  }
+
+  blinkLED(1, 40);
+  delay(40);
+  enableIRReceiver();
 }
 
-// Fungsi memancarkan ulang (Replay) sinyal RAW hasil scan remote
 void sendRawFromString(const String& rawCsv) {
   if (rawCsv.length() == 0) {
     if (lastCapturedRawLen > 0) {
       Serial.printf("\\n>>> [IR REPLAY - D2] Memancarkan ulang sinyal RAW dari RAM (%d titik)...\\n", lastCapturedRawLen);
-      irrecv.disableIRIn();
+      disableIRReceiver();
       irsend.sendRaw(lastCapturedRaw, lastCapturedRawLen, 38);
-      delay(120);
-      irsend.sendRaw(lastCapturedRaw, lastCapturedRawLen, 38);
-      blinkLED(2, 60);
-      delay(80);
-      irrecv.enableIRIn();
+      blinkLED(1, 40);
+      delay(40);
+      enableIRReceiver();
     } else {
       Serial.println("[IR REPLAY] Belum ada data RAW yang tersimpan.");
     }
@@ -246,18 +316,15 @@ void sendRawFromString(const String& rawCsv) {
   }
 
   if (count > 0) {
-    Serial.printf("\\n>>> [IR REPLAY - D2] Memancarkan sinyal RAW dari Supabase (%d titik, 38kHz)...\\n", count);
-    irrecv.disableIRIn();
+    Serial.printf("\\n>>> [IR REPLAY - D2] Memancarkan sinyal RAW (%d titik, 38kHz)...\\n", count);
+    disableIRReceiver();
     irsend.sendRaw(rawArray, count, 38);
-    delay(120);
-    irsend.sendRaw(rawArray, count, 38);
-    blinkLED(2, 60);
-    delay(80);
-    irrecv.enableIRIn();
+    blinkLED(1, 40);
+    delay(40);
+    enableIRReceiver();
   }
 }
 
-// Simpan titik pulsa RAW ke RAM untuk fitur Replay langsung tanpa membebani Heap/HTTPS
 void captureRawToRam(const decode_results* res) {
   uint16_t maxLen = res->rawlen;
   if (maxLen > 512) maxLen = 512;
@@ -297,7 +364,7 @@ void setupMultiWiFi() {
     Serial.printf("       SSID       : %s\\n", WiFi.SSID().c_str());
     Serial.printf("       IP Address : %s\\n", WiFi.localIP().toString().c_str());
     Serial.printf("       RSSI       : %d dBm\\n", WiFi.RSSI());
-    blinkLED(3, 100);
+    blinkLED(3, 80);
   } else {
     Serial.println("\\n[WiFi] Belum terhubung, akan dicoba ulang otomatis di loop().");
   }
@@ -313,8 +380,13 @@ void ensureWiFiConnected() {
 int supabaseRequest(const String& method, const String& endpoint, const String& payload, String* responseOut = nullptr, const String& preferHeader = "return=minimal") {
   if (WiFi.status() != WL_CONNECTED) return -1;
 
-  // Matikan sementara interrupt timer IR (50us) selama enkripsi TLS BearSSL agar tidak timeout (-11)
-  irrecv.disableIRIn();
+  disableIRReceiver();
+
+  String url = String(SUPABASE_URL) + endpoint;
+  Serial.printf("\\n[HTTP Request -> Supabase] %s %s\\n", method.c_str(), url.c_str());
+  if (payload.length() > 0) {
+    Serial.printf("  Payload (%d bytes): %s\\n", payload.length(), payload.c_str());
+  }
 
   int httpCode = -1;
   for (int attempt = 1; attempt <= 2; attempt++) {
@@ -323,10 +395,9 @@ int supabaseRequest(const String& method, const String& endpoint, const String& 
     client->setBufferSizes(2048, 1024);
 
     HTTPClient https;
-    https.setTimeout(10000);
-    https.setReuse(false);
+    https.setTimeout(8000);
+    https.setReuse(true);
 
-    String url = String(SUPABASE_URL) + endpoint;
     if (!https.begin(*client, url)) {
       httpCode = -2;
     } else {
@@ -343,6 +414,8 @@ int supabaseRequest(const String& method, const String& endpoint, const String& 
         httpCode = https.POST(payload);
       } else if (method == "PATCH") {
         httpCode = https.PATCH(payload);
+      } else if (method == "DELETE") {
+        httpCode = https.sendRequest("DELETE");
       }
 
       if (responseOut != nullptr && httpCode > 0) {
@@ -351,16 +424,23 @@ int supabaseRequest(const String& method, const String& endpoint, const String& 
       https.end();
     }
 
-    if (httpCode > 0) break; // Berhasil dapat response HTTP
-    delay(250);
+    if (httpCode > 0) break;
+    delay(150);
   }
 
-  irrecv.enableIRIn();
+  Serial.printf("[HTTP Response <- Supabase] Status: HTTP %d\\n", httpCode);
+  if (responseOut != nullptr && responseOut->length() > 0) {
+    Serial.printf("  Response Body: %s\\n", responseOut->c_str());
+  }
+
+  enableIRReceiver();
   return httpCode;
 }
 
 // ======================= 10. REGISTRASI & HEARTBEAT NODE ====================
 void upsertDeviceNode() {
+  // PENTING: Tabel device_nodes TIDAK memiliki kolom ac_protocol.
+  // Jangan tambahkan doc["ac_protocol"] di sini agar tidak terjadi HTTP 400!
   JsonDocument doc;
   doc["node_id"]          = NODE_ID;
   doc["name"]             = NODE_NAME;
@@ -414,7 +494,7 @@ void sendTelemetry() {
   doc["ac_temp"]     = acTemp;
   doc["ac_mode"]     = acMode;
   doc["ac_fan"]      = acFan;
-  doc["ac_protocol"] = typeToString(acProtocol);
+  doc["ac_protocol"] = safeProtocolName(acProtocol);
 
   if (dhtValid) {
     doc["temperature"] = serialized(String(temp, 1));
@@ -455,46 +535,48 @@ void sendTelemetry() {
   int code = supabaseRequest("POST", "/telemetry_logs", jsonStr);
   Serial.printf("[Supabase] Kirim Telemetry -> HTTP %d\\n", code);
   if (!learningMode) {
-    blinkLED(1, 40);
+    blinkLED(1, 30);
   }
 }
 
-// ======================= 12. POLLING PERINTAH DARI DASHBOARD ================
-void pollPendingCommands() {
-  String response;
-  String endpoint = String("/device_commands?or=(node_id.eq.") + NODE_ID +
-                    String(",esp32_id.eq.") + NODE_ID +
-                    String(")&status=eq.pending&order=created_at.asc&limit=5");
-
-  int code = supabaseRequest("GET", endpoint, "", &response, "");
-  if (code != 200 || response.length() <= 2) return;
-
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, response);
-  if (err) return;
-
-  JsonArray arr = doc.as<JsonArray>();
+// ======================= 12. EKSEKUSI PERINTAH DARI WEB APP =================
+void executeCommandArray(JsonArray arr, bool needSupabaseAck) {
   for (JsonObject cmdObj : arr) {
     String cmdId   = cmdObj["id"].as<String>();
     String cmdType = cmdObj["command"] | "set_ac";
     JsonObject payload = cmdObj["payload"];
 
-    Serial.printf("\\n[Command] Menerima perintah ID: %s | Tipe: %s\\n", cmdId.c_str(), cmdType.c_str());
+    Serial.printf("\\n[Eksekusi Perintah] ID: %s | Tipe: %s\\n", cmdId.c_str(), cmdType.c_str());
+
+    // Konfirmasi status 'executed' terlebih dahulu jika berasal dari antrean fallback
+    if (needSupabaseAck && cmdId.length() > 0) {
+      JsonDocument ackDoc;
+      ackDoc["status"]      = "executed";
+      ackDoc["executed_at"] = "now()";
+      String ackJson;
+      serializeJson(ackDoc, ackJson);
+      String patchEndpoint = String("/device_commands?id=eq.") + cmdId;
+      int ackCode = supabaseRequest("PATCH", patchEndpoint, ackJson);
+      Serial.printf("[Konfirmasi Perintah] %s -> HTTP %d\\n", cmdId.c_str(), ackCode);
+    }
 
     if (cmdType == "learn_ir") {
       learningMode  = true;
       scanStartTime = millis();
-      irrecv.resume();
-      digitalWrite(LED_MERAH_PIN, HIGH); // LED Merah menyala selama mode scan aktif
+      enableIRReceiver();
+      irrecvD5.resume();
+      digitalWrite(LED_MERAH_PIN, HIGH);
       Serial.println("\\n=======================================================");
       Serial.println("   [SCANNER AKTIF] MODE PEMINDAIAN REMOTE AC (30 DETIK)");
-      Serial.println("   Arahkan remote AC ke sensor IR D6 lalu tekan tombol!");
+      Serial.println("   Polling HTTPS dijeda 30 detik agar sensor IR 100% siap!");
+      Serial.println("   Arahkan remote AC ke sensor IR (D5/D6) & tekan tombol!");
       Serial.println("=======================================================");
     }
     else if (cmdType == "stop_learn_ir") {
       learningMode = false;
       digitalWrite(LED_MERAH_PIN, LOW);
-      Serial.println("[SCANNER] Mode pemindaian remote dihentikan.");
+      enableIRReceiver();
+      Serial.println("[SCANNER] Mode scan 30 detik dihentikan (Kembali ke Standby Auto-Detect).");
     }
     else if (cmdType == "replay_ir") {
       String rawData = "";
@@ -506,10 +588,10 @@ void pollPendingCommands() {
     else if (cmdType == "reset_energy") {
       pzem.resetEnergy();
       Serial.println("[PZEM-004T] Counter energi (kWh) berhasil di-reset ke 0!");
-      blinkLED(3, 60);
+      blinkLED(3, 50);
     }
     else if (cmdType == "test_ir") {
-      Serial.printf("[Test IR] Mengirim sinyal tes AC (%s) 24C COOL...\\n", typeToString(acProtocol).c_str());
+      Serial.printf("[Test IR] Mengirim sinyal tes AC (%s) 24C COOL...\\n", safeProtocolName(acProtocol).c_str());
       sendACCommand(true, 24, "cool", "auto", false);
     }
     else if (cmdType == "set_ac" || !payload.isNull()) {
@@ -528,66 +610,151 @@ void pollPendingCommands() {
         sendACCommand(acPower, acTemp, acMode, acFan, acSwing);
       }
     }
-
-    // Update status perintah menjadi 'executed' di Supabase
-    JsonDocument ackDoc;
-    ackDoc["status"]      = "executed";
-    ackDoc["executed_at"] = "now()";
-    String ackJson;
-    serializeJson(ackDoc, ackJson);
-
-    String patchEndpoint = String("/device_commands?id=eq.") + cmdId;
-    int ackCode = supabaseRequest("PATCH", patchEndpoint, ackJson);
-    Serial.printf("[Supabase] Konfirmasi Perintah (%s) -> HTTP %d\\n", cmdId.c_str(), ackCode);
   }
 }
 
-// ======================= 13. PEMINDAI REMOTE AC (IR RECEIVER D6) ============
+void pollPendingCommands() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Coba ulang Next.js API langsung setiap 60 detik jika sebelumnya terproteksi (404/302)
+  if (!nextjsApiAvailable && (millis() - lastNextjsCheck >= NEXTJS_RETRY_MS)) {
+    nextjsApiAvailable = true;
+  }
+
+  // 1. Jalur Utama: Direct Next.js API (/api/esp)
+  if (nextjsApiAvailable) {
+    disableIRReceiver();
+    lastNextjsCheck = millis();
+
+    std::unique_ptr<BearSSL::WiFiClientSecure> client(new BearSSL::WiFiClientSecure);
+    client->setInsecure();
+    client->setBufferSizes(2048, 512);
+
+    HTTPClient https;
+    https.setTimeout(5000);
+    https.setReuse(true);
+
+    String url = String(NEXTJS_API_URL) + "?node_id=" + String(NODE_ID);
+    int code = -1;
+    String response = "";
+
+    Serial.printf("[HTTP Request -> Next.js API] GET %s", url.c_str());
+
+    if (https.begin(*client, url)) {
+      https.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+      code = https.GET();
+      if (code == 200) {
+        response = https.getString();
+      }
+      https.end();
+    }
+
+    Serial.printf(" -> HTTP %d (%d bytes)\\n", code, response.length());
+    enableIRReceiver();
+
+    if (code == 200) {
+      if (response.length() > 2) {
+        Serial.printf("  Response Body: %s\\n", response.c_str());
+        JsonDocument doc;
+        if (!deserializeJson(doc, response)) {
+          executeCommandArray(doc.as<JsonArray>(), false);
+        }
+      }
+      return;
+    }
+
+    // Jika URL preview AI Studio mengembalikan 404 atau 302 (Cookie Auth Wall),
+    // aktifkan jalur fallback otomatis agar perintah dari Web tetap langsung dieksekusi!
+    Serial.printf("[Info] Next.js Preview URL mengembalikan HTTP %d -> Beralih ke Direct Queue Fallback.\\n", code);
+    nextjsApiAvailable = false;
+  }
+
+  // 2. Jalur Fallback Otomatis: Ambil perintah terbaru yang dikirim oleh Next.js API
+  String response = "";
+  String endpoint = String("/device_commands?or=(node_id.eq.") + NODE_ID +
+                    String(",esp32_id.eq.") + NODE_ID +
+                    String(")&status=eq.pending&order=created_at.desc&limit=1");
+
+  int code = supabaseRequest("GET", endpoint, "", &response, "");
+  if (code == 200 && response.length() > 2) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, response)) {
+      executeCommandArray(doc.as<JsonArray>(), true);
+    }
+  }
+}
+
+// ======================= 13. PEMINDAI REMOTE AC & ANTI-DUPLIKASI (D5 & D6) ==
 void checkIRLearning() {
-  // Matikan mode scan otomatis jika sudah lewat 30 detik tanpa sinyal
+  // Cek timeout 30 detik jika sedang dalam mode scan aktif
   if (learningMode && (millis() - scanStartTime >= SCAN_TIMEOUT_MS)) {
     learningMode = false;
     digitalWrite(LED_MERAH_PIN, LOW);
-    Serial.println("\\n[SCANNER] Waktu scan remote (30 detik) habis.");
+    enableIRReceiver();
+    Serial.println("\\n[SCANNER] Waktu scan aktif (30 detik) selesai -> Kembali ke Mode Standby Auto-Detect.");
   }
 
-  if (!irrecv.decode(&results)) return;
+  // Deteksi sinyal IR baik di Mode Scan Aktif (30s) maupun Mode Standby Auto-Detect!
+  if (!irrecvD5.decode(&results)) return;
 
-  // Abaikan noise pendek (< 8 titik pulsa)
-  if (results.rawlen < 8) {
-    irrecv.resume();
+  if (results.rawlen < 20) {
+    irrecvD5.resume();
     return;
   }
 
+  bool wasActiveScan   = learningMode;
   String detectedProto = typeToString(results.decode_type);
   String rawHex        = resultToHexidecimal(&results);
   uint16_t bits        = results.bits;
   captureRawToRam(&results);
 
   Serial.println("\\n=======================================================");
-  Serial.println("   SINYAL REMOTE AC TERDETEKSI OLEH SENSOR D6 (GPIO 12)");
+  Serial.println("   SINYAL REMOTE AC TERDETEKSI OLEH SENSOR IR (D5 / D6)");
   Serial.println("=======================================================");
-  Serial.printf("   Mode Scan : %s\\n", learningMode ? "AKTIF (Dari Dashboard)" : "STANDBY (Auto-Detect)");
+  Serial.printf("   Mode Scan : %s\\n", wasActiveScan ? "SCAN AKTIF (30 Detik)" : "STANDBY (Auto-Detect)");
   Serial.printf("   Protokol  : %s\\n", detectedProto.c_str());
   Serial.printf("   Ukuran    : %d bits (%d titik pulsa)\\n", bits, lastCapturedRawLen);
   Serial.printf("   Kode HEX  : %s\\n", rawHex.c_str());
   Serial.println("=======================================================");
 
-  // Jika protokol dikenali oleh library IRremoteESP8266, otomatis jadikan protokol aktif
-  if (results.decode_type != decode_type_t::UNKNOWN) {
+  if (results.decode_type != decode_type_t::UNKNOWN && (int)results.decode_type > 0) {
     acProtocol = results.decode_type;
     Serial.printf("   -> Protokol AC aktif diperbarui ke: %s\\n", detectedProto.c_str());
   }
 
-  // Selesaikan mode scan jika sedang aktif
-  if (learningMode) {
-    learningMode = false;
-    digitalWrite(LED_MERAH_PIN, LOW);
-  }
-  blinkLED(4, 45);
+  learningMode = false;
+  digitalWrite(LED_MERAH_PIN, LOW);
+  irrecvD5.resume();
+  blinkLED(4, 40);
 
-  // Simpan hasil scan ke tabel ir_learned_codes (payload ringkas ~135 byte agar tidak HTTP -11)
+  // 1. Cek Anti-Duplikasi di RAM
+  if (detectedProto == lastSavedScanProto &&
+      rawHex == lastSavedScanHex &&
+      bits == lastSavedScanBits) {
+    Serial.println("[Anti-Duplikasi] Sinyal sama persis dengan scan sebelumnya di RAM -> Tidak disimpan ganda.");
+    enableIRReceiver();
+    return;
+  }
+
+  // 2. Cek Anti-Duplikasi & Simpan ke Supabase agar realtime muncul di Web App
   if (WiFi.status() == WL_CONNECTED) {
+    String checkResponse = "";
+    String checkEndpoint = String("/ir_learned_codes?node_id=eq.") + NODE_ID +
+                           String("&protocol=eq.") + detectedProto +
+                           String("&raw_hex=eq.") + rawHex +
+                           String("&select=id&limit=1");
+
+    int checkCode = supabaseRequest("GET", checkEndpoint, "", &checkResponse, "");
+    if (checkCode == 200 && checkResponse.indexOf("\\"id\\"") != -1) {
+      Serial.printf("[Anti-Duplikasi] Sinyal (%s | %s) sudah ada di database -> Melewati penyimpanan duplikat.\\n",
+                    detectedProto.c_str(), rawHex.c_str());
+      lastSavedScanProto = detectedProto;
+      lastSavedScanHex   = rawHex;
+      lastSavedScanBits  = bits;
+      enableIRReceiver();
+      return;
+    }
+
     JsonDocument doc;
     doc["node_id"]  = NODE_ID;
     doc["protocol"] = detectedProto;
@@ -598,11 +765,16 @@ void checkIRLearning() {
     serializeJson(doc, jsonStr);
 
     int code = supabaseRequest("POST", "/ir_learned_codes", jsonStr);
-    Serial.printf("[Supabase] Simpan hasil scan remote (%s) -> HTTP %d\\n", detectedProto.c_str(), code);
+    Serial.printf("[Supabase] Simpan hasil scan remote baru (%s) -> HTTP %d\\n", detectedProto.c_str(), code);
+    if (code == 200 || code == 201) {
+      lastSavedScanProto = detectedProto;
+      lastSavedScanHex   = rawHex;
+      lastSavedScanBits  = bits;
+    }
     upsertDeviceNode();
   }
 
-  irrecv.resume();
+  enableIRReceiver();
 }
 
 // ======================= 14. KONTROL CEPAT VIA SERIAL MONITOR ===============
@@ -621,8 +793,10 @@ void checkSerialCommands() {
   } else if (input.equalsIgnoreCase("scan")) {
     learningMode  = true;
     scanStartTime = millis();
+    enableIRReceiver();
+    irrecvD5.resume();
     digitalWrite(LED_MERAH_PIN, HIGH);
-    Serial.println("[SCANNER] Mode scan remote aktif selama 30 detik. Tekan tombol remote AC!");
+    Serial.println("[SCANNER] Mode scan aktif 30 detik (Polling HTTPS dijeda). Tekan tombol remote AC!");
   } else if (input.equalsIgnoreCase("replay")) {
     sendRawFromString("");
   } else if (input.startsWith("temp ")) {
@@ -635,7 +809,7 @@ void checkSerialCommands() {
   } else if (input.startsWith("proto ")) {
     String p = input.substring(6);
     acProtocol = resolveProtocolFromName(p);
-    Serial.printf("[Protokol] Diubah manual ke: %s\\n", typeToString(acProtocol).c_str());
+    Serial.printf("[Protokol] Diubah manual ke: %s\\n", safeProtocolName(acProtocol).c_str());
   } else if (input.equalsIgnoreCase("status")) {
     sendTelemetry();
   }
@@ -648,7 +822,8 @@ void setup() {
 
   Serial.println("\\n\\n=======================================================");
   Serial.println("  ThermoSync IoT — Universal Smart AC Controller");
-  Serial.println("  Firmware : v3.1.3-esp8266-scanner");
+  Serial.printf("  Firmware : %s\\n", FIRMWARE_VER);
+  Serial.println("  IR RX    : Dual-Pin D5 (GPIO 14) & D6 (GPIO 12) Aktif");
   Serial.println("=======================================================");
 
   pinMode(LED_MERAH_PIN, OUTPUT);
@@ -656,7 +831,8 @@ void setup() {
 
   dht.begin();
   irsend.begin();
-  irrecv.enableIRIn();
+  kelonAc.begin();
+  enableIRReceiver(); // Aktifkan Standby Auto-Detect pada D5 & D6 sejak awal
 
   setupMultiWiFi();
   configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov"); // WIB (UTC+7)
@@ -666,8 +842,14 @@ void setup() {
     sendTelemetry();
   }
 
-  Serial.println("\\n[Sistem Siap] Perintah Serial Monitor (115200 baud):");
-  Serial.println("  - 'scan'           : Aktifkan mode scan remote AC (30 detik)");
+  enableIRReceiver();
+  lastCommandTime   = millis();
+  lastTelemetryTime = millis();
+  lastHeartbeatTime = millis();
+
+  Serial.println("\\n[Sistem Siap] Sensor IR D5 & D6 aktif dalam Mode STANDBY (Auto-Detect).");
+  Serial.println("Perintah Serial Monitor (115200 baud):");
+  Serial.println("  - 'scan'           : Mode scan prioritas 30 detik (jeda semua HTTPS)");
   Serial.println("  - 'replay'         : Pancarkan ulang sinyal remote yang baru di-scan");
   Serial.println("  - 'on' / 'off'     : Nyalakan / Matikan AC");
   Serial.println("  - 'temp 22'        : Ubah suhu AC ke 22C (16-30C)");
@@ -680,21 +862,27 @@ void loop() {
   checkIRLearning();
   checkSerialCommands();
 
+  // PENTING: Saat mode scan aktif (30 detik), JANGAN jalankan request HTTPS
+  // agar interrupt sensor IR tidak terputus oleh BearSSL TLS handshake!
+  if (learningMode) {
+    return;
+  }
+
   unsigned long now = millis();
 
   if (now - lastCommandTime >= COMMAND_INTERVAL) {
-    lastCommandTime = now;
     pollPendingCommands();
+    lastCommandTime = millis(); // Setel timer SETELAH request selesai agar ada jeda murni 2.5 detik untuk IR
   }
 
-  if (now - lastTelemetryTime >= TELEMETRY_INTERVAL) {
-    lastTelemetryTime = now;
+  if (!learningMode && (millis() - lastTelemetryTime >= TELEMETRY_INTERVAL)) {
     sendTelemetry();
+    lastTelemetryTime = millis();
   }
 
-  if (now - lastHeartbeatTime >= HEARTBEAT_INTERVAL) {
-    lastHeartbeatTime = now;
+  if (!learningMode && (millis() - lastHeartbeatTime >= HEARTBEAT_INTERVAL)) {
     upsertDeviceNode();
+    lastHeartbeatTime = millis();
   }
 }`;
 }

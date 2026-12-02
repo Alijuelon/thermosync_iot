@@ -57,6 +57,7 @@ import {
   type CommandSource,
   type IrTxPin,
   type LearnedIrCode,
+  type TelemetryHistoryRecord,
 } from '@/lib/iot-engine';
 import { SparklineChart } from '@/components/sparkline-chart';
 import { PzemTelemetryPanel } from '@/components/pzem-telemetry-panel';
@@ -78,6 +79,9 @@ export default function ThermoSyncApp() {
   const [appliances, setAppliances] = useState<ACAppliance[]>([]);
   const [commands, setCommands] = useState<DeviceCommand[]>([]);
   const [learnedIrCodes, setLearnedIrCodes] = useState<LearnedIrCode[]>([]);
+  const [telemetryHistoryLogs, setTelemetryHistoryLogs] = useState<
+    TelemetryHistoryRecord[]
+  >([]);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
   const [isRefreshingSync, setIsRefreshingSync] = useState<boolean>(false);
   const refreshBackendRef = useRef<(() => Promise<void>) | null>(null);
@@ -170,6 +174,9 @@ export default function ThermoSyncApp() {
         }
         if (Array.isArray(data.learnedIrCodes)) {
           setLearnedIrCodes(data.learnedIrCodes);
+        }
+        if (Array.isArray(data.telemetryHistoryLogs)) {
+          setTelemetryHistoryLogs(data.telemetryHistoryLogs);
         }
         setNowMs(Date.now());
 
@@ -953,6 +960,30 @@ export default function ThermoSyncApp() {
     }
   };
 
+  const handleDeleteLearnedIrCode = async (codeId: string) => {
+    const target = learnedIrCodes.find((c) => c.id === codeId);
+    setLearnedIrCodes((prev) =>
+      prev.filter(
+        (c) =>
+          c.id !== codeId &&
+          !(
+            target &&
+            c.nodeId === target.nodeId &&
+            c.protocol === target.protocol &&
+            c.rawHex === target.rawHex
+          )
+      )
+    );
+    persistIotMutation({
+      action: 'delete_learned_ir',
+      codeId,
+      nodeId: target?.nodeId,
+      protocol: target?.protocol,
+      rawHex: target?.rawHex,
+    });
+    showToast('warning', 'Hasil deteksi sinyal remote dihapus.');
+  };
+
   const onlineDashboardNodes = getOnlineDashboardNodes(userEsp32Nodes, nowMs);
   const offlineDashboardNodes = userEsp32Nodes.filter(
     (n) => !isEsp32Online(n.lastSeen, nowMs)
@@ -1142,17 +1173,6 @@ export default function ThermoSyncApp() {
                         <Sliders className="w-3.5 h-3.5 text-sky-500" />
                         <span>Remote</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setScannerTargetEsp32Id(undefined);
-                          setActiveNav('scanner');
-                        }}
-                        className="h-9 inline-flex items-center gap-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-3 text-xs font-bold whitespace-nowrap shadow-xs"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Tambah AC</span>
-                      </button>
                     </div>
                   )}
                 </div>
@@ -1272,13 +1292,15 @@ export default function ThermoSyncApp() {
                       node.id
                     );
                     const isConfirmingBulkOff = confirmBulkOffHubId === node.id;
+                    const hasLiveDht = node.temperature > 0 || node.humidity > 0;
+                    const hasLivePzem = hasPzemReading(node.pzem);
 
                     return (
                       <div
                         key={node.id}
                         className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-4 sm:p-6 space-y-5 shadow-sm"
                       >
-                        {/* Card Header: Room Name, Status Pill, Temp & Humidity, Bulk Power ON/OFF, and Full-Width Sparkline */}
+                        {/* Card Header: Room Name, Status Pill, Realtime Sensor Output (only when ESP sends live sensor data), and Bulk Power ON/OFF */}
                         <div className="flex flex-col gap-4 pb-4 border-b border-slate-100 dark:border-zinc-800/80">
                           <div className="flex flex-col gap-3.5">
                             <div className="min-w-0">
@@ -1327,48 +1349,61 @@ export default function ThermoSyncApp() {
                               </p>
                             </div>
 
-                            {/* Prominent Real-Time Sensor Bar & Large Master AC Controls */}
+                            {/* Prominent Real-Time Sensor Bar (only for active live sensors) & Large Master AC Controls */}
                             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                              {/* Real-time Room Sensor Bar: Temp (°C), Humidity (%), & Active Power (W/kW) */}
-                              <div
-                                className={`w-full lg:w-auto grid ${
-                                  hasPzemReading(node.pzem) ? 'grid-cols-3' : 'grid-cols-2'
-                                } sm:inline-flex items-center divide-x divide-slate-200 dark:divide-zinc-800 sm:divide-x-0 sm:gap-5 rounded-2xl bg-slate-50 dark:bg-zinc-950 border border-slate-200/80 dark:border-zinc-800 py-3 sm:px-6 sm:py-3.5 font-mono tabular-nums`}
-                              >
-                                <span className="inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 sm:px-0 font-bold text-lg sm:text-3xl tracking-tight text-slate-900 dark:text-zinc-50 whitespace-nowrap">
-                                  <Thermometer className="w-4 h-4 sm:w-6 sm:h-6 text-sky-500 shrink-0" />
-                                  <span>
-                                    {node.temperature > 0
-                                      ? `${node.temperature.toFixed(1)}°C`
-                                      : '--°C'}
-                                  </span>
-                                </span>
-                                <span
-                                  aria-hidden="true"
-                                  className="hidden sm:block h-7 w-px bg-slate-200 dark:bg-zinc-800"
-                                />
-                                <span className="inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 sm:px-0 font-bold text-lg sm:text-3xl tracking-tight text-slate-700 dark:text-zinc-200 whitespace-nowrap">
-                                  <Droplets className="w-4 h-4 sm:w-6 sm:h-6 text-sky-400 shrink-0" />
-                                  <span>
-                                    {node.humidity > 0 ? `${node.humidity}%` : '--%'}
-                                  </span>
-                                </span>
-                                {hasPzemReading(node.pzem) && (
-                                  <>
-                                    <span
-                                      aria-hidden="true"
-                                      className="hidden sm:block h-7 w-px bg-slate-200 dark:bg-zinc-800"
-                                    />
-                                    <span className="inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 sm:px-0 font-bold text-lg sm:text-3xl tracking-tight text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
-                                      <Zap className="w-4 h-4 sm:w-6 sm:h-6 text-amber-500 shrink-0" />
-                                      <span>
-                                        {formatPzemPower(node.pzem?.power).value}{' '}
-                                        {formatPzemPower(node.pzem?.power).unit}
+                              {(hasLiveDht || hasLivePzem) && (
+                                <div
+                                  className={`w-full lg:w-auto grid ${
+                                    hasLiveDht && hasLivePzem
+                                      ? 'grid-cols-3'
+                                      : hasLiveDht
+                                      ? 'grid-cols-2'
+                                      : 'grid-cols-1'
+                                  } sm:inline-flex items-center divide-x divide-slate-200 dark:divide-zinc-800 sm:divide-x-0 sm:gap-5 rounded-2xl bg-slate-50 dark:bg-zinc-950 border border-slate-200/80 dark:border-zinc-800 py-3 sm:px-6 sm:py-3.5 font-mono tabular-nums`}
+                                >
+                                  {hasLiveDht && (
+                                    <>
+                                      <span className="inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 sm:px-0 font-bold text-lg sm:text-3xl tracking-tight text-slate-900 dark:text-zinc-50 whitespace-nowrap">
+                                        <Thermometer className="w-4 h-4 sm:w-6 sm:h-6 text-sky-500 shrink-0" />
+                                        <span>
+                                          {node.temperature > 0
+                                            ? `${node.temperature.toFixed(1)}°C`
+                                            : '--°C'}
+                                        </span>
                                       </span>
-                                    </span>
-                                  </>
-                                )}
-                              </div>
+                                      <span
+                                        aria-hidden="true"
+                                        className="hidden sm:block h-7 w-px bg-slate-200 dark:bg-zinc-800"
+                                      />
+                                      <span className="inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 sm:px-0 font-bold text-lg sm:text-3xl tracking-tight text-slate-700 dark:text-zinc-200 whitespace-nowrap">
+                                        <Droplets className="w-4 h-4 sm:w-6 sm:h-6 text-sky-400 shrink-0" />
+                                        <span>
+                                          {node.humidity > 0
+                                            ? `${node.humidity}%`
+                                            : '--%'}
+                                        </span>
+                                      </span>
+                                    </>
+                                  )}
+                                  {hasLivePzem && (
+                                    <>
+                                      {hasLiveDht && (
+                                        <span
+                                          aria-hidden="true"
+                                          className="hidden sm:block h-7 w-px bg-slate-200 dark:bg-zinc-800"
+                                        />
+                                      )}
+                                      <span className="inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2 sm:px-0 font-bold text-lg sm:text-3xl tracking-tight text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                                        <Zap className="w-4 h-4 sm:w-6 sm:h-6 text-amber-500 shrink-0" />
+                                        <span>
+                                          {formatPzemPower(node.pzem?.power).value}{' '}
+                                          {formatPzemPower(node.pzem?.power).unit}
+                                        </span>
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              )}
 
                               {isConfirmingBulkOff ? (
                                 <div className="min-h-[48px] sm:min-h-[56px] flex flex-wrap items-center justify-between sm:justify-start gap-2.5 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm">
@@ -1426,25 +1461,29 @@ export default function ThermoSyncApp() {
                             </div>
                           </div>
 
-                          {/* Full-Width Sparkline Section spanning entire card width */}
-                          <div className="w-full">
-                            <div className="w-full rounded-2xl bg-slate-50/70 dark:bg-zinc-950/60 border border-slate-200/70 dark:border-zinc-800/80 px-4 py-3">
-                              <SparklineChart
-                                data={node.telemetryHistory}
-                                accentColor={online ? '#38BDF8' : '#71717A'}
-                                height={52}
-                              />
+                          {/* Full-Width Sparkline Section only rendered when DHT22 has live realtime output */}
+                          {hasLiveDht && node.telemetryHistory.length >= 2 && (
+                            <div className="w-full">
+                              <div className="w-full rounded-2xl bg-slate-50/70 dark:bg-zinc-950/60 border border-slate-200/70 dark:border-zinc-800/80 px-4 py-3">
+                                <SparklineChart
+                                  data={node.telemetryHistory}
+                                  accentColor={online ? '#38BDF8' : '#71717A'}
+                                  height={52}
+                                />
+                              </div>
                             </div>
-                          </div>
+                          )}
                         </div>
 
-                        {/* Modul PZEM-004T v4.0 — 6 Parameter Listrik AC (Sensor CT 100A) */}
-                        <PzemTelemetryPanel
-                          pzem={node.pzem}
-                          online={online}
-                          onResetEnergy={() => handleResetEnergyNode(node)}
-                          isResettingEnergy={resettingEnergyNodeId === node.id}
-                        />
+                        {/* Modul PZEM-004T v4.0 — only rendered when ESP sends live PZEM output */}
+                        {hasLivePzem && (
+                          <PzemTelemetryPanel
+                            pzem={node.pzem}
+                            online={online}
+                            onResetEnergy={() => handleResetEnergyNode(node)}
+                            isResettingEnergy={resettingEnergyNodeId === node.id}
+                          />
+                        )}
 
                         {/* Sub-Grid Multi-AC */}
                         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -1614,21 +1653,6 @@ export default function ThermoSyncApp() {
                               </div>
                             );
                           })}
-
-                          {/* "+ Tambah AC" Dashed Card */}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setScannerTargetEsp32Id(node.id);
-                              setActiveNav('scanner');
-                            }}
-                            className="min-h-[112px] rounded-2xl border-2 border-dashed border-slate-200/90 dark:border-zinc-800/90 hover:border-sky-500/60 dark:hover:border-sky-500/60 bg-slate-50/30 dark:bg-zinc-950/30 p-4 flex flex-col items-center justify-center gap-1.5 text-xs font-bold text-slate-500 dark:text-zinc-400 hover:text-sky-600 dark:hover:text-sky-400 transition-colors"
-                          >
-                            <div className="w-8 h-8 rounded-full bg-sky-500/10 text-sky-500 flex items-center justify-center">
-                              <Plus className="w-4 h-4" />
-                            </div>
-                            <span>+ Tambah AC Baru</span>
-                          </button>
                         </div>
                       </div>
                     );
@@ -1684,6 +1708,7 @@ export default function ThermoSyncApp() {
                   onSendTestIrSignal={handleSendTestIrSignal}
                   onApplyDynamicProtocol={handleApplyDynamicProtocol}
                   onSaveScannedAppliance={handleSaveScannedAppliance}
+                  onDeleteLearnedIrCode={handleDeleteLearnedIrCode}
                 />
               </motion.div>
             )}
@@ -1722,6 +1747,7 @@ export default function ThermoSyncApp() {
               >
                 <HistoryActivityView
                   commands={userCommands}
+                  telemetryHistoryLogs={telemetryHistoryLogs}
                   onClearHistory={() => {
                     setCommands((prev) =>
                       prev.filter((c) => !userHubIds.has(c.esp32Id))

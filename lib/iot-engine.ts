@@ -110,6 +110,25 @@ export interface LearnedIrCode {
   createdAt: string;
 }
 
+export interface TelemetryHistoryRecord {
+  id: string;
+  nodeId: string;
+  temperature: number | null;
+  humidity: number | null;
+  voltage: number | null;
+  current: number | null;
+  power: number | null;
+  energy: number | null;
+  frequency: number | null;
+  pf: number | null;
+  rssi: number | null;
+  acPower: boolean | null;
+  acTemp: number | null;
+  acMode: string | null;
+  acProtocol: string | null;
+  createdAt: string;
+}
+
 export interface ACAppliance {
   id: string;
   esp32Id: string;

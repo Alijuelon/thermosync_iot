@@ -11,6 +11,7 @@ import {
   type FullStateIRPayload,
   type IrTxPin,
   type LearnedIrCode,
+  type TelemetryHistoryRecord,
   type TelemetryPoint,
 } from '@/lib/iot-engine';
 import { getSupabaseServerClient } from '@/lib/supabase';
@@ -227,6 +228,11 @@ export function mergeLiveDeviceData(params: {
         deviceToken: dn.device_token || existing.deviceToken,
         // Authentic ESP8266 presence comes from device_nodes/telemetry_logs, not legacy esp32_nodes
         lastSeen: dnLastSeen,
+        // Reset legacy database sensor cache so Dashboard only shows real-time ESP8266 output
+        temperature: 0,
+        humidity: 0,
+        pzem: undefined,
+        telemetryHistory: [],
       });
     } else {
       byId.set(dn.node_id, {
@@ -292,22 +298,19 @@ export function mergeLiveDeviceData(params: {
 
     const latestTemp = parseOptionalNumber(latest.temperature);
     const latestHum = parseOptionalNumber(latest.humidity);
+    const hasLiveDht =
+      (latestTemp !== null && latestTemp > 0) ||
+      (latestHum !== null && latestHum > 0);
 
-    // Find newest log with valid PZEM reading (in case one cycle missed PZEM)
-    const latestPzemLog =
-      sortedDesc.find((l) => {
-        const v = parseOptionalNumber(l.voltage);
-        return v !== null && v > 0;
-      }) || latest;
+    // Strictly read PZEM from the latest real-time ESP8266 packet (do NOT fallback to older DB rows)
+    const voltage = parseOptionalNumber(latest.voltage);
+    const current = parseOptionalNumber(latest.current);
+    const power = parseOptionalNumber(latest.power);
+    const energy = parseOptionalNumber(latest.energy);
+    const frequency = parseOptionalNumber(latest.frequency);
+    const pf = parseOptionalNumber(latest.power_factor);
 
-    const voltage = parseOptionalNumber(latestPzemLog.voltage);
-    const current = parseOptionalNumber(latestPzemLog.current);
-    const power = parseOptionalNumber(latestPzemLog.power);
-    const energy = parseOptionalNumber(latestPzemLog.energy);
-    const frequency = parseOptionalNumber(latestPzemLog.frequency);
-    const pf = parseOptionalNumber(latestPzemLog.power_factor);
-
-    const hasPzem =
+    const hasLivePzem =
       voltage !== null ||
       current !== null ||
       power !== null ||
@@ -315,19 +318,21 @@ export function mergeLiveDeviceData(params: {
       frequency !== null ||
       pf !== null;
 
-    // Build chronological temperature sparkline from telemetry_logs (up to 16 points)
-    const logHistory: TelemetryPoint[] = sortedDesc
-      .filter((l) => {
-        const t = parseOptionalNumber(l.temperature);
-        return t !== null && t > 0;
-      })
-      .slice(0, 16)
-      .reverse()
-      .map((l) => ({
-        time: formatIsoToWibHHMM(l.created_at),
-        temp: Number(l.temperature),
-        humidity: Math.round(Number(l.humidity ?? 0)),
-      }));
+    // Build chronological temperature sparkline ONLY if live DHT22 currently has output
+    const logHistory: TelemetryPoint[] = hasLiveDht
+      ? sortedDesc
+          .filter((l) => {
+            const t = parseOptionalNumber(l.temperature);
+            return t !== null && t > 0;
+          })
+          .slice(0, 16)
+          .reverse()
+          .map((l) => ({
+            time: formatIsoToWibHHMM(l.created_at),
+            temp: Number(l.temperature),
+            humidity: Math.round(Number(l.humidity ?? 0)),
+          }))
+      : [];
 
     const existingTs = hardwareNodeIds.has(nodeId)
       ? Date.parse(existing.lastSeen) || 0
@@ -337,12 +342,13 @@ export function mergeLiveDeviceData(params: {
     byId.set(nodeId, {
       ...existing,
       lastSeen: latestTs >= existingTs ? latest.created_at : existing.lastSeen,
-      temperature: latestTemp !== null && latestTemp > 0 ? latestTemp : existing.temperature,
-      humidity: latestHum !== null && latestHum > 0 ? Math.round(latestHum) : existing.humidity,
+      temperature: latestTemp !== null && latestTemp > 0 ? latestTemp : 0,
+      humidity:
+        latestHum !== null && latestHum > 0 ? Math.round(latestHum) : 0,
       rssi: typeof latest.rssi === 'number' ? latest.rssi : existing.rssi,
-      pzem: hasPzem
+      pzem: hasLivePzem
         ? { voltage, current, power, energy, frequency, pf }
-        : existing.pzem,
+        : undefined,
       liveAcState:
         typeof latest.ac_power === 'boolean' || latest.ac_protocol
           ? {
@@ -354,12 +360,7 @@ export function mergeLiveDeviceData(params: {
               updatedAt: latest.created_at,
             }
           : existing.liveAcState,
-      telemetryHistory:
-        logHistory.length >= 2
-          ? logHistory
-          : logHistory.length === 1 && existing.telemetryHistory.length < 2
-          ? logHistory
-          : existing.telemetryHistory,
+      telemetryHistory: logHistory,
     });
   }
 
@@ -498,6 +499,7 @@ export interface SupabaseSnapshotResult {
   appliances?: ACAppliance[];
   commands?: DeviceCommand[];
   learnedIrCodes?: LearnedIrCode[];
+  telemetryHistoryLogs?: TelemetryHistoryRecord[];
 }
 
 export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
@@ -507,6 +509,8 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
       nodesRes,
       deviceNodesRes,
       telemetryLogsRes,
+      dhtHistoryRes,
+      pzemHistoryRes,
       appsRes,
       cmdsRes,
       learnedIrRes,
@@ -519,6 +523,18 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
       supabase
         .from('telemetry_logs')
         .select('*')
+        .order('created_at', { ascending: false })
+        .limit(30),
+      supabase
+        .from('telemetry_logs')
+        .select('*')
+        .not('temperature', 'is', null)
+        .order('created_at', { ascending: false })
+        .limit(40),
+      supabase
+        .from('telemetry_logs')
+        .select('*')
+        .not('voltage', 'is', null)
         .order('created_at', { ascending: false })
         .limit(40),
       supabase
@@ -559,17 +575,67 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
       telemetryLogs: (telemetryLogsRes.data || []) as DbTelemetryLogRow[],
     });
 
-    const learnedIrCodes: LearnedIrCode[] = (
-      (learnedIrRes.data || []) as DbIrLearnedCodeRow[]
-    ).map((row) => ({
-      id: String(row.id),
-      nodeId: row.node_id,
-      protocol: row.protocol || 'UNKNOWN',
-      rawHex: row.raw_hex || '',
-      bits: Number(row.bits ?? 0),
-      rawData: row.raw_data || undefined,
-      createdAt: row.created_at,
-    }));
+    // Combine and deduplicate historical telemetry logs for Riwayat charts & categories
+    const rawTelemetryMap = new Map<string, DbTelemetryLogRow>();
+    const allRawTelemetry = [
+      ...((telemetryLogsRes.data || []) as DbTelemetryLogRow[]),
+      ...((dhtHistoryRes.data || []) as DbTelemetryLogRow[]),
+      ...((pzemHistoryRes.data || []) as DbTelemetryLogRow[]),
+    ];
+    for (const row of allRawTelemetry) {
+      const key = String(row.id);
+      if (!rawTelemetryMap.has(key)) {
+        rawTelemetryMap.set(key, row);
+      }
+    }
+    const telemetryHistoryLogs: TelemetryHistoryRecord[] = Array.from(
+      rawTelemetryMap.values()
+    )
+      .sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      )
+      .map((row) => ({
+        id: String(row.id),
+        nodeId: row.node_id,
+        temperature: parseOptionalNumber(row.temperature),
+        humidity: parseOptionalNumber(row.humidity),
+        voltage: parseOptionalNumber(row.voltage),
+        current: parseOptionalNumber(row.current),
+        power: parseOptionalNumber(row.power),
+        energy: parseOptionalNumber(row.energy),
+        frequency: parseOptionalNumber(row.frequency),
+        pf: parseOptionalNumber(row.power_factor),
+        rssi: typeof row.rssi === 'number' ? row.rssi : null,
+        acPower: typeof row.ac_power === 'boolean' ? row.ac_power : null,
+        acTemp: typeof row.ac_temp === 'number' ? row.ac_temp : null,
+        acMode: row.ac_mode || null,
+        acProtocol: row.ac_protocol || null,
+        createdAt: row.created_at,
+      }));
+
+    const rawLearnedRows = (learnedIrRes.data || []) as DbIrLearnedCodeRow[];
+    const seenLearnedKeys = new Set<string>();
+    const learnedIrCodes: LearnedIrCode[] = [];
+
+    for (const row of rawLearnedRows) {
+      const proto = (row.protocol || 'UNKNOWN').trim().toUpperCase();
+      const hex = (row.raw_hex || '').trim().toUpperCase();
+      const bits = Number(row.bits ?? 0);
+      const dedupKey = `${row.node_id}|${proto}|${bits}|${hex}`;
+      if (!seenLearnedKeys.has(dedupKey)) {
+        seenLearnedKeys.add(dedupKey);
+        learnedIrCodes.push({
+          id: String(row.id),
+          nodeId: row.node_id,
+          protocol: proto,
+          rawHex: row.raw_hex || '',
+          bits,
+          rawData: row.raw_data || undefined,
+          createdAt: row.created_at,
+        });
+      }
+    }
 
     const mappedAppliances = ((appsRes.data || []) as DbAcApplianceRow[]).map(
       mapDbApplianceToDomain
@@ -588,6 +654,7 @@ export async function fetchAllFromSupabase(): Promise<SupabaseSnapshotResult> {
         mapDbCommandToDomain
       ),
       learnedIrCodes,
+      telemetryHistoryLogs,
     };
   } catch (err: unknown) {
     return {

@@ -19,6 +19,7 @@ import {
   fetchPendingCommandsForNode,
 } from '@/lib/supabase-iot-repo';
 import { getSupabaseServerClient } from '@/lib/supabase';
+import { enqueueDirectEspCommand } from '@/lib/esp-command-queue';
 
 export const dynamic = 'force-dynamic';
 
@@ -46,6 +47,7 @@ export async function GET() {
       appliances: dbSnapshot.appliances || [],
       commands: dbSnapshot.commands || [],
       learnedIrCodes: dbSnapshot.learnedIrCodes || [],
+      telemetryHistoryLogs: dbSnapshot.telemetryHistoryLogs || [],
     });
   }
 
@@ -62,6 +64,7 @@ export async function GET() {
     appliances: [],
     commands: [],
     learnedIrCodes: [],
+    telemetryHistoryLogs: [],
   });
 }
 
@@ -157,6 +160,25 @@ export async function POST(req: NextRequest) {
         lastSource: source,
       };
 
+      // Enqueue directly into Next.js API memory queue for immediate ESP8266 execution via /api/esp
+      enqueueDirectEspCommand({
+        id: command.id,
+        nodeId: esp32.id,
+        command: 'set_ac',
+        payload: command.payload,
+        createdAt: nowIso,
+      });
+
+      try {
+        const supabase = getSupabaseServerClient();
+        await supabase
+          .from('device_commands')
+          .update({ status: 'executed', executed_at: nowIso })
+          .eq('status', 'pending');
+      } catch {
+        // Ignore cleanup error
+      }
+
       const [cmdRes, appRes] = await Promise.all([
         insertCommandInSupabase(command, 'set_ac'),
         upsertApplianceInSupabase(updatedAppliance),
@@ -171,7 +193,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1B. Hardware Node Command (reset_energy / learn_ir / stop_learn_ir / replay_ir / test_ir) for ESP8266 v3.1.0
+    // 1B. Hardware Node Command (reset_energy / learn_ir / stop_learn_ir / replay_ir / test_ir) for ESP8266
     if (action === 'hardware_command') {
       const { esp32Id, esp32Name, firmwareCommand, rawData } = body as {
         esp32Id: string;
@@ -238,6 +260,26 @@ export async function POST(req: NextRequest) {
         status: 'pending',
         createdAt: nowIso,
       };
+
+      // Enqueue directly into Next.js API memory queue for immediate ESP8266 execution via /api/esp
+      enqueueDirectEspCommand({
+        id: command.id,
+        nodeId: esp32Id,
+        command: firmwareCommand,
+        payload: command.payload,
+        createdAt: nowIso,
+      });
+
+      // Clear any previous pending commands so ESP8266 executes the latest command immediately
+      try {
+        const supabase = getSupabaseServerClient();
+        await supabase
+          .from('device_commands')
+          .update({ status: 'executed', executed_at: nowIso })
+          .eq('status', 'pending');
+      } catch {
+        // Ignore cleanup error
+      }
 
       const cmdRes = await insertCommandInSupabase(command, firmwareCommand);
       return NextResponse.json({
@@ -311,6 +353,25 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       };
 
+      // Enqueue directly into Next.js API memory queue for immediate ESP8266 execution via /api/esp
+      enqueueDirectEspCommand({
+        id: command.id,
+        nodeId: esp32Id,
+        command: 'set_ac',
+        payload: command.payload,
+        createdAt: nowIso,
+      });
+
+      try {
+        const supabase = getSupabaseServerClient();
+        await supabase
+          .from('device_commands')
+          .update({ status: 'executed', executed_at: nowIso })
+          .eq('status', 'pending');
+      } catch {
+        // Ignore cleanup error
+      }
+
       const cmdRes = await insertCommandInSupabase(command, 'set_ac');
       return NextResponse.json({
         ok: cmdRes.ok,
@@ -363,6 +424,13 @@ export async function POST(req: NextRequest) {
       }
       const appRes = await upsertApplianceInSupabase(appliance);
       if (command) {
+        enqueueDirectEspCommand({
+          id: command.id,
+          nodeId: appliance.esp32Id,
+          command: 'set_ac',
+          payload: command.payload,
+          createdAt: command.createdAt,
+        });
         await insertCommandInSupabase(command);
       }
       return NextResponse.json({
@@ -396,6 +464,37 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: !error, error: error?.message });
       }
       return NextResponse.json({ ok: true });
+    }
+
+    // 6B. Delete a detected IR learned code (and any identical duplicate rows) from ir_learned_codes
+    if (action === 'delete_learned_ir') {
+      const { codeId, nodeId, protocol, rawHex } = body as {
+        codeId?: string;
+        nodeId?: string;
+        protocol?: string;
+        rawHex?: string;
+      };
+      if (!codeId) {
+        return NextResponse.json(
+          { error: 'codeId wajib diisi' },
+          { status: 400 }
+        );
+      }
+      const supabase = getSupabaseServerClient();
+      const { error } = await supabase
+        .from('ir_learned_codes')
+        .delete()
+        .eq('id', codeId);
+
+      if (nodeId && protocol && rawHex) {
+        await supabase
+          .from('ir_learned_codes')
+          .delete()
+          .eq('node_id', nodeId)
+          .eq('protocol', protocol)
+          .eq('raw_hex', rawHex);
+      }
+      return NextResponse.json({ ok: !error, error: error?.message });
     }
 
     // 7. ESP8266 Heartbeat, DHT22 + PZEM-004T Telemetry, and Command Polling
