@@ -70,6 +70,66 @@ import { getSupabaseClient } from '@/lib/supabase';
 
 type NavSection = 'dashboard' | 'controller' | 'scanner' | 'devices' | 'history';
 
+// Wait for real ESP8266 hardware execution confirmation (device_commands.status === 'executed')
+async function waitForEspCommandExecution(
+  commandId: string,
+  targetAppliance?: ACAppliance,
+  maxWaitMs = 11000
+): Promise<{ executed: boolean; latencyMs: number }> {
+  const pollIntervalMs = 700;
+  const maxAttempts = Math.max(1, Math.ceil(maxWaitMs / pollIntervalMs));
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    try {
+      const res = await fetch('/api/iot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'check_command_status',
+          commandId,
+          targetAppliance,
+        }),
+      });
+      const json = await res.json();
+      if (json?.status === 'executed') {
+        return {
+          executed: true,
+          latencyMs: attempt * pollIntervalMs,
+        };
+      }
+      if (json?.status === 'timeout') {
+        return {
+          executed: false,
+          latencyMs: attempt * pollIntervalMs,
+        };
+      }
+    } catch {
+      // Continue polling until timeout
+    }
+  }
+
+  // Mark timeout in Supabase so stale pending command does not linger
+  try {
+    await fetch('/api/iot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'check_command_status',
+        commandId,
+        markTimeout: true,
+      }),
+    });
+  } catch {
+    // Ignore cleanup error
+  }
+
+  return {
+    executed: false,
+    latencyMs: maxWaitMs,
+  };
+}
+
 export default function ThermoSyncApp() {
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
   const [isDark, setIsDark] = useState<boolean>(false);
@@ -107,6 +167,9 @@ export default function ThermoSyncApp() {
   const [applyingProtoAppId, setApplyingProtoAppId] = useState<string | null>(
     null
   );
+  const [pendingApplianceActions, setPendingApplianceActions] = useState<
+    Record<string, string>
+  >({});
 
   const [syncState, setSyncState] = useState<{
     status: 'idle' | 'sending' | 'confirmed' | 'remote_synced' | 'timeout_error';
@@ -304,13 +367,15 @@ export default function ThermoSyncApp() {
 
     const parentNode = esp32Nodes.find((n) => n.id === targetApp.esp32Id);
     if (!parentNode || !isEsp32Online(parentNode.lastSeen, nowMs)) {
-      showToast('error', `${formatFriendlyDeviceName(parentNode?.name)} sedang terputus.`);
+      showToast(
+        'error',
+        `${formatFriendlyDeviceName(parentNode?.name)} sedang terputus.`
+      );
       return;
     }
 
-    const previousState: ACState = { ...targetApp.state };
     const fullPayload = buildFullStatePayload(targetApp, nextPartial);
-    const optimisticState: ACState = {
+    const targetState: ACState = {
       power: fullPayload.power,
       temp: fullPayload.temp,
       mode: fullPayload.mode,
@@ -318,24 +383,32 @@ export default function ThermoSyncApp() {
       swing: fullPayload.swing,
     };
 
+    const loadingLabel =
+      typeof nextPartial.power === 'boolean'
+        ? nextPartial.power
+          ? 'Menyalakan AC...'
+          : 'Mematikan AC...'
+        : typeof nextPartial.temp === 'number'
+        ? `Mengatur ${nextPartial.temp}°C...`
+        : nextPartial.mode
+        ? `Mode ${nextPartial.mode.toUpperCase()}...`
+        : nextPartial.fan
+        ? `Fan ${nextPartial.fan.toUpperCase()}...`
+        : typeof nextPartial.swing === 'boolean'
+        ? `Swing ${nextPartial.swing ? 'ON' : 'OFF'}...`
+        : 'Menunggu ESP...';
+
     const currentTs = nowMs + 1000;
     setNowMs(currentTs);
     const pendingCmdId = `cmd-${currentTs}-${applianceId}`;
     const nowIso = new Date(currentTs).toISOString();
     const chBadge = getIrChannelInfo(targetApp.irTxPin).shortBadge;
 
-    setAppliances((prev) =>
-      prev.map((app) =>
-        app.id === applianceId
-          ? {
-              ...app,
-              state: optimisticState,
-              lastUpdated: nowIso,
-              lastSource: source,
-            }
-          : app
-      )
-    );
+    // Do NOT update appliances state yet! Wait for real ESP8266 confirmation first.
+    setPendingApplianceActions((prev) => ({
+      ...prev,
+      [applianceId]: loadingLabel,
+    }));
 
     const pendingCommand: DeviceCommand = {
       id: pendingCmdId,
@@ -346,8 +419,8 @@ export default function ThermoSyncApp() {
       source,
       actionSummary:
         source === 'Remote Fisik'
-          ? `Remote: ${formatCommandSummary(optimisticState)}`
-          : `[${chBadge}] ${formatCommandSummary(optimisticState)}`,
+          ? `Remote: ${formatCommandSummary(targetState)}`
+          : `[${chBadge}] ${formatCommandSummary(targetState)}`,
       payload: fullPayload,
       status: 'pending',
       createdAt: nowIso,
@@ -356,16 +429,16 @@ export default function ThermoSyncApp() {
     setCommands((prev) => [pendingCommand, ...prev]);
     setSyncState({
       status: 'sending',
-      message: 'Mengirim...',
+      message: `${loadingLabel} (Menunggu respon ESP8266)`,
     });
 
     if (options?.simulateTimeout) {
       setTimeout(() => {
-        setAppliances((prev) =>
-          prev.map((app) =>
-            app.id === applianceId ? { ...app, state: previousState } : app
-          )
-        );
+        setPendingApplianceActions((prev) => {
+          const next = { ...prev };
+          delete next[applianceId];
+          return next;
+        });
         setCommands((prev) =>
           prev.map((c) =>
             c.id === pendingCmdId ? { ...c, status: 'timeout' } : c
@@ -373,9 +446,12 @@ export default function ThermoSyncApp() {
         );
         setSyncState({
           status: 'timeout_error',
-          message: 'Timeout · Rollback',
+          message: 'Timeout · ESP8266 Tidak Merespons',
         });
-        showToast('warning', 'Smart Hub tidak merespons. State dikembalikan.');
+        showToast(
+          'warning',
+          'ESP8266 tidak merespons perintah. Tampilan tidak diubah.'
+        );
       }, 600);
       return;
     }
@@ -395,37 +471,100 @@ export default function ThermoSyncApp() {
       });
       const json = await res.json();
       if (json?.ok && json.command) {
+        const realCmdId = json.command.id as string;
         setCommands((prev) =>
           prev.map((c) => (c.id === pendingCmdId ? json.command : c))
         );
-        setSyncState({
-          status: source === 'Remote Fisik' ? 'remote_synced' : 'confirmed',
-          message:
-            source === 'Remote Fisik'
-              ? 'Sinkronisasi Remote'
-              : 'Terkirim ke Perangkat',
-        });
-        setTimeout(() => {
+
+        const execResult = await waitForEspCommandExecution(
+          realCmdId,
+          json.appliance
+        );
+
+        if (execResult.executed) {
+          const confirmedIso = new Date().toISOString();
+          setAppliances((prev) =>
+            prev.map((app) =>
+              app.id === applianceId
+                ? {
+                    ...(json.appliance || app),
+                    state: targetState,
+                    lastUpdated: confirmedIso,
+                    lastSource: source,
+                  }
+                : app
+            )
+          );
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === realCmdId ? { ...c, status: 'executed' } : c
+            )
+          );
+          setSyncState({
+            status: source === 'Remote Fisik' ? 'remote_synced' : 'confirmed',
+            message:
+              source === 'Remote Fisik'
+                ? 'Sinkronisasi Remote'
+                : 'Dieksekusi oleh ESP8266',
+            latencyMs: execResult.latencyMs,
+          });
+          showToast(
+            'success',
+            `ESP8266 merespons: ${formatCommandSummary(targetState)} (${execResult.latencyMs}ms)`
+          );
           if (refreshBackendRef.current) void refreshBackendRef.current();
-        }, 3200);
+        } else {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === realCmdId ? { ...c, status: 'timeout' } : c
+            )
+          );
+          setSyncState({
+            status: 'timeout_error',
+            message: 'ESP8266 tidak merespons · Status tetap',
+          });
+          showToast(
+            'error',
+            'ESP8266 tidak merespons perintah dalam batas waktu. Status AC tidak diubah.'
+          );
+        }
       } else {
+        setCommands((prev) =>
+          prev.map((c) =>
+            c.id === pendingCmdId ? { ...c, status: 'timeout' } : c
+          )
+        );
         setSyncState({
           status: 'timeout_error',
-          message: 'Gagal menyimpan perintah',
+          message: 'Gagal mengirim perintah',
         });
-        showToast('error', json?.error || 'Gagal mengirim perintah ke Supabase.');
+        showToast(
+          'error',
+          json?.error || 'Gagal mengirim perintah ke Supabase.'
+        );
       }
     } catch {
+      setCommands((prev) =>
+        prev.map((c) =>
+          c.id === pendingCmdId ? { ...c, status: 'timeout' } : c
+        )
+      );
       setSyncState({
         status: 'timeout_error',
         message: 'Koneksi gagal',
       });
       showToast('error', 'Koneksi gagal saat mengirim perintah AC.');
+    } finally {
+      setPendingApplianceActions((prev) => {
+        const next = { ...prev };
+        delete next[applianceId];
+        return next;
+      });
     }
   };
 
-  // Sequential Bulk Power Control (ON or OFF) with Staggered Queue Animation
-  const handleBulkPowerHub = (esp32Id: string, targetPower: boolean) => {
+  // Sequential Bulk Power Control (ON or OFF) with Real ESP8266 Confirmation
+  const handleBulkPowerHub = async (esp32Id: string, targetPower: boolean) => {
     const hub = esp32Nodes.find((n) => n.id === esp32Id);
     if (!hub || !isEsp32Online(hub.lastSeen, nowMs)) return;
 
@@ -451,24 +590,14 @@ export default function ThermoSyncApp() {
     });
     setBulkQueueStatus((prev) => ({ ...prev, ...initialQueue }));
 
-    targetAppliances.forEach((ac, idx) => {
-      setTimeout(() => {
-        handleDispatchStateChange(ac.id, { power: targetPower }, 'Web');
-        setBulkQueueStatus((prev) => {
-          const next = { ...prev };
-          delete next[ac.id];
-          return next;
-        });
-        if (idx === targetAppliances.length - 1) {
-          showToast(
-            'success',
-            `${targetAppliances.length} AC di ${hub.name} berhasil ${
-              targetPower ? 'dinyalakan' : 'dimatikan'
-            } secara bersamaan.`
-          );
-        }
-      }, (idx + 1) * 380);
-    });
+    for (const ac of targetAppliances) {
+      await handleDispatchStateChange(ac.id, { power: targetPower }, 'Web');
+      setBulkQueueStatus((prev) => {
+        const next = { ...prev };
+        delete next[ac.id];
+        return next;
+      });
+    }
   };
 
   const handleRefreshLiveSync = async () => {
@@ -495,14 +624,31 @@ export default function ThermoSyncApp() {
         }),
       });
       const json = await res.json();
-      if (json?.ok) {
-        if (json.command) {
-          setCommands((prev) => [json.command, ...prev]);
+      if (json?.ok && json.command) {
+        setCommands((prev) => [json.command, ...prev]);
+        const execResult = await waitForEspCommandExecution(json.command.id);
+        if (execResult.executed) {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'executed' } : c
+            )
+          );
+          showToast(
+            'success',
+            `ESP8266 merespons: Pemakaian listrik (kWh) pada ${formatFriendlyDeviceName(node.name)} berhasil di-reset.`
+          );
+          if (refreshBackendRef.current) void refreshBackendRef.current();
+        } else {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'timeout' } : c
+            )
+          );
+          showToast(
+            'error',
+            'ESP8266 tidak merespons perintah Reset kWh.'
+          );
         }
-        showToast(
-          'success',
-          `Perintah Reset kWh dikirim ke ${formatFriendlyDeviceName(node.name)}.`
-        );
       } else {
         showToast(
           'error',
@@ -516,8 +662,16 @@ export default function ThermoSyncApp() {
     }
   };
 
-  const handleTriggerLearnIr = async (esp32Id: string) => {
+  const handleTriggerLearnIr = async (
+    esp32Id: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const node = esp32Nodes.find((n) => n.id === esp32Id);
+    if (!node || !isEsp32Online(node.lastSeen, nowMs)) {
+      const msg =
+        'Perangkat ESP8266 sedang Offline. Tidak dapat memulai scan remote.';
+      showToast('error', msg);
+      return { ok: false, error: msg };
+    }
     try {
       const res = await fetch('/api/iot', {
         method: 'POST',
@@ -530,26 +684,45 @@ export default function ThermoSyncApp() {
         }),
       });
       const json = await res.json();
-      if (json?.ok) {
-        if (json.command) {
-          setCommands((prev) => [json.command, ...prev]);
-        }
-        showToast(
-          'success',
-          'Mode Scan Remote diaktifkan (30 detik). Arahkan remote AC ke perangkat.'
-        );
-        setTimeout(() => {
+      if (json?.ok && json.command) {
+        setCommands((prev) => [json.command, ...prev]);
+        const execResult = await waitForEspCommandExecution(json.command.id);
+        if (execResult.executed) {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'executed' } : c
+            )
+          );
+          showToast(
+            'success',
+            `ESP8266 merespons (${execResult.latencyMs}ms): Mode Scan Remote aktif selama 30 detik.`
+          );
           if (refreshBackendRef.current) void refreshBackendRef.current();
-        }, 3200);
-      } else {
-        showToast('error', json?.error || 'Gagal mengaktifkan mode scan remote.');
+          return { ok: true };
+        }
+        setCommands((prev) =>
+          prev.map((c) =>
+            c.id === json.command.id ? { ...c, status: 'timeout' } : c
+          )
+        );
+        const timeoutMsg =
+          'ESP8266 tidak merespons perintah scan dalam batas waktu.';
+        showToast('error', timeoutMsg);
+        return { ok: false, error: timeoutMsg };
       }
+      const errMsg = json?.error || 'Gagal mengaktifkan mode scan remote.';
+      showToast('error', errMsg);
+      return { ok: false, error: errMsg };
     } catch {
-      showToast('error', 'Koneksi gagal saat mengirim perintah scan remote.');
+      const errMsg = 'Koneksi gagal saat mengirim perintah scan remote.';
+      showToast('error', errMsg);
+      return { ok: false, error: errMsg };
     }
   };
 
-  const handleTriggerStopLearnIr = async (esp32Id: string) => {
+  const handleTriggerStopLearnIr = async (
+    esp32Id: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const node = esp32Nodes.find((n) => n.id === esp32Id);
     try {
       const res = await fetch('/api/iot', {
@@ -565,9 +738,22 @@ export default function ThermoSyncApp() {
       const json = await res.json();
       if (json?.ok && json.command) {
         setCommands((prev) => [json.command, ...prev]);
+        const execResult = await waitForEspCommandExecution(
+          json.command.id,
+          undefined,
+          5000
+        );
+        if (execResult.executed) {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'executed' } : c
+            )
+          );
+        }
       }
+      return { ok: true };
     } catch {
-      // Non-blocking stop notification
+      return { ok: false };
     }
   };
 
@@ -586,22 +772,34 @@ export default function ThermoSyncApp() {
         }),
       });
       const json = await res.json();
-      if (json?.ok) {
-        if (json.command) {
-          setCommands((prev) => [json.command, ...prev]);
-        }
-        showToast(
-          'success',
-          'Sinyal asli remote dipancarkan ulang ke AC.'
-        );
-        setTimeout(() => {
+      if (json?.ok && json.command) {
+        setCommands((prev) => [json.command, ...prev]);
+        const execResult = await waitForEspCommandExecution(json.command.id);
+        if (execResult.executed) {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'executed' } : c
+            )
+          );
+          showToast(
+            'success',
+            'ESP8266 merespons: Sinyal asli remote dipancarkan ulang ke AC.'
+          );
           if (refreshBackendRef.current) void refreshBackendRef.current();
-        }, 3200);
+        } else {
+          showToast('error', 'ESP8266 tidak merespons perintah pancar ulang.');
+        }
       } else {
-        showToast('error', json?.error || 'Gagal memancarkan ulang sinyal remote.');
+        showToast(
+          'error',
+          json?.error || 'Gagal memancarkan ulang sinyal remote.'
+        );
       }
     } catch {
-      showToast('error', 'Koneksi gagal saat memancarkan ulang sinyal remote.');
+      showToast(
+        'error',
+        'Koneksi gagal saat memancarkan ulang sinyal remote.'
+      );
     }
   };
 
@@ -619,17 +817,23 @@ export default function ThermoSyncApp() {
         }),
       });
       const json = await res.json();
-      if (json?.ok) {
-        if (json.command) {
-          setCommands((prev) => [json.command, ...prev]);
-        }
-        showToast(
-          'success',
-          'Sinyal tes dikirim ke perangkat.'
-        );
-        setTimeout(() => {
+      if (json?.ok && json.command) {
+        setCommands((prev) => [json.command, ...prev]);
+        const execResult = await waitForEspCommandExecution(json.command.id);
+        if (execResult.executed) {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'executed' } : c
+            )
+          );
+          showToast(
+            'success',
+            'ESP8266 merespons: Sinyal tes berhasil dipancarkan.'
+          );
           if (refreshBackendRef.current) void refreshBackendRef.current();
-        }, 3200);
+        } else {
+          showToast('error', 'ESP8266 tidak merespons sinyal tes.');
+        }
       } else {
         showToast('error', json?.error || 'Gagal mengirim sinyal tes.');
       }
@@ -651,6 +855,12 @@ export default function ThermoSyncApp() {
     label: string;
   }): Promise<{ ok: boolean; error?: string }> => {
     const node = esp32Nodes.find((n) => n.id === params.esp32Id);
+    if (!node || !isEsp32Online(node.lastSeen, nowMs)) {
+      const msg =
+        'Perangkat ESP8266 sedang Offline. Tidak dapat mengirim sinyal tes.';
+      showToast('error', msg);
+      return { ok: false, error: msg };
+    }
     try {
       const res = await fetch('/api/iot', {
         method: 'POST',
@@ -671,20 +881,35 @@ export default function ThermoSyncApp() {
         }),
       });
       const json = await res.json();
-      if (json?.ok) {
-        if (json.command) {
-          setCommands((prev) => [json.command, ...prev]);
-        }
-        showToast(
-          'success',
-          `Sinyal ${params.brand || params.protocol} dikirim ke ${formatFriendlyDeviceName(node?.name)}.`
-        );
-        setTimeout(() => {
+      if (json?.ok && json.command) {
+        setCommands((prev) => [json.command, ...prev]);
+        const execResult = await waitForEspCommandExecution(json.command.id);
+        if (execResult.executed) {
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'executed' } : c
+            )
+          );
+          showToast(
+            'success',
+            `ESP8266 merespons (${execResult.latencyMs}ms): Sinyal ${params.brand || params.protocol} berhasil dipancarkan.`
+          );
           if (refreshBackendRef.current) void refreshBackendRef.current();
-        }, 3200);
-        return { ok: true };
+          return { ok: true };
+        }
+        setCommands((prev) =>
+          prev.map((c) =>
+            c.id === json.command.id ? { ...c, status: 'timeout' } : c
+          )
+        );
+        const timeoutMsg = 'ESP8266 tidak merespons perintah tes sinyal.';
+        showToast('error', timeoutMsg);
+        return { ok: false, error: timeoutMsg };
       }
-      return { ok: false, error: json?.error || 'Gagal mengirim sinyal ke AC.' };
+      return {
+        ok: false,
+        error: json?.error || 'Gagal mengirim sinyal ke AC.',
+      };
     } catch {
       return { ok: false, error: 'Koneksi gagal saat mengirim sinyal ke AC.' };
     }
@@ -703,8 +928,19 @@ export default function ThermoSyncApp() {
       : appliances.find((a) => a.esp32Id === params.esp32Id);
     const parentNode = esp32Nodes.find((n) => n.id === params.esp32Id);
 
+    if (!parentNode || !isEsp32Online(parentNode.lastSeen, nowMs)) {
+      const msg =
+        'Perangkat ESP8266 sedang Offline. Tidak dapat menerapkan protokol.';
+      showToast('error', msg);
+      return { ok: false, error: msg };
+    }
+
     if (targetApp) {
       setApplyingProtoAppId(targetApp.id);
+      setPendingApplianceActions((prev) => ({
+        ...prev,
+        [targetApp.id]: `Menerapkan ${params.protocol}...`,
+      }));
       try {
         const res = await fetch('/api/iot', {
           method: 'POST',
@@ -722,23 +958,41 @@ export default function ThermoSyncApp() {
           }),
         });
         const json = await res.json();
-        if (json?.ok) {
-          if (json.appliance) {
-            setAppliances((prev) =>
-              prev.map((a) => (a.id === targetApp.id ? json.appliance : a))
-            );
-          }
-          if (json.command) {
-            setCommands((prev) => [json.command, ...prev]);
-          }
-          showToast(
-            'success',
-            `Pengaturan ${params.brand} diterapkan pada ${targetApp.name}.`
+        if (json?.ok && json.command) {
+          setCommands((prev) => [json.command, ...prev]);
+          const execResult = await waitForEspCommandExecution(
+            json.command.id,
+            json.appliance
           );
-          setTimeout(() => {
+
+          if (execResult.executed) {
+            if (json.appliance) {
+              setAppliances((prev) =>
+                prev.map((a) => (a.id === targetApp.id ? json.appliance : a))
+              );
+            }
+            setCommands((prev) =>
+              prev.map((c) =>
+                c.id === json.command.id ? { ...c, status: 'executed' } : c
+              )
+            );
+            showToast(
+              'success',
+              `ESP8266 merespons (${execResult.latencyMs}ms): Protokol ${params.brand} (${params.protocol}) diterapkan pada ${targetApp.name}.`
+            );
             if (refreshBackendRef.current) void refreshBackendRef.current();
-          }, 3200);
-          return { ok: true };
+            return { ok: true };
+          }
+
+          setCommands((prev) =>
+            prev.map((c) =>
+              c.id === json.command.id ? { ...c, status: 'timeout' } : c
+            )
+          );
+          const timeoutMsg =
+            'ESP8266 tidak merespons penerapan protokol. Pengaturan AC tidak diubah.';
+          showToast('error', timeoutMsg);
+          return { ok: false, error: timeoutMsg };
         }
         showToast('error', json?.error || 'Gagal menerapkan protokol AC.');
         return { ok: false, error: json?.error };
@@ -747,6 +1001,11 @@ export default function ThermoSyncApp() {
         return { ok: false, error: 'Koneksi gagal' };
       } finally {
         setApplyingProtoAppId(null);
+        setPendingApplianceActions((prev) => {
+          const next = { ...prev };
+          delete next[targetApp.id];
+          return next;
+        });
       }
     }
 
@@ -1490,6 +1749,11 @@ export default function ThermoSyncApp() {
                           {roomAppliances.map((ac) => {
                             const chInfo = getIrChannelInfo(ac.irTxPin);
                             const queueItem = bulkQueueStatus[ac.id];
+                            const pendingActionLabel =
+                              pendingApplianceActions[ac.id];
+                            const isAcBusy = Boolean(
+                              pendingActionLabel || queueItem
+                            );
                             const ModeIcon =
                               ac.state.mode === 'cool'
                                 ? Snowflake
@@ -1503,7 +1767,7 @@ export default function ThermoSyncApp() {
                               <div
                                 key={ac.id}
                                 className={`rounded-2xl border p-4 flex flex-col justify-between gap-3.5 transition-all ${
-                                  queueItem
+                                  isAcBusy
                                     ? 'border-amber-500/50 bg-amber-500/5'
                                     : ac.state.power
                                     ? 'border-slate-200/90 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-950/90'
@@ -1527,8 +1791,13 @@ export default function ThermoSyncApp() {
                                     </p>
                                   </div>
 
-                                  {/* Quick Toggle Power ON/OFF or Staggered Queue Spinner */}
-                                  {queueItem ? (
+                                  {/* Quick Toggle Power ON/OFF or Real-Time ESP8266 Execution Spinner */}
+                                  {pendingActionLabel ? (
+                                    <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 px-2.5 py-1.5 text-[11px] font-mono font-bold text-amber-600 dark:text-amber-400 shrink-0">
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      <span>{pendingActionLabel}</span>
+                                    </div>
+                                  ) : queueItem ? (
                                     <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 text-[11px] font-mono font-bold text-amber-600 dark:text-amber-400 shrink-0">
                                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                                       <span>
@@ -1539,7 +1808,7 @@ export default function ThermoSyncApp() {
                                     <motion.button
                                       whileTap={{ scale: 0.94 }}
                                       type="button"
-                                      disabled={!online}
+                                      disabled={!online || isAcBusy}
                                       aria-label={`Toggle Power ${ac.name}`}
                                       onClick={() =>
                                         handleDispatchStateChange(
@@ -1563,6 +1832,7 @@ export default function ThermoSyncApp() {
                                 <div className="flex items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-zinc-800/70">
                                   <select
                                     aria-label={`Protokol IR ${ac.name}`}
+                                    disabled={isAcBusy}
                                     value={
                                       dashboardProtoDrafts[ac.id] ||
                                       ac.protocol.toUpperCase()
@@ -1573,7 +1843,7 @@ export default function ThermoSyncApp() {
                                         [ac.id]: e.target.value,
                                       }))
                                     }
-                                    className="flex-1 min-w-0 h-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 text-[11px] font-semibold text-slate-700 dark:text-zinc-200"
+                                    className="flex-1 min-w-0 h-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 text-[11px] font-semibold text-slate-700 dark:text-zinc-200 disabled:opacity-50"
                                   >
                                     {DYNAMIC_IR_PROTOCOL_OPTIONS.map((opt) => (
                                       <option
@@ -1586,7 +1856,9 @@ export default function ThermoSyncApp() {
                                   </select>
                                   <button
                                     type="button"
-                                    disabled={applyingProtoAppId === ac.id}
+                                    disabled={
+                                      applyingProtoAppId === ac.id || isAcBusy
+                                    }
                                     onClick={() => {
                                       const chosenProto = (
                                         dashboardProtoDrafts[ac.id] ||
@@ -1603,11 +1875,16 @@ export default function ThermoSyncApp() {
                                         state: ac.state,
                                       });
                                     }}
-                                    className="h-8 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 px-2.5 text-[11px] font-bold text-sky-600 dark:text-sky-400 whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors"
+                                    className="h-8 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 px-2.5 text-[11px] font-bold text-sky-600 dark:text-sky-400 whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors inline-flex items-center gap-1"
                                   >
-                                    {applyingProtoAppId === ac.id
-                                      ? '...'
-                                      : 'Terapkan'}
+                                    {applyingProtoAppId === ac.id ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <span>ESP...</span>
+                                      </>
+                                    ) : (
+                                      'Terapkan'
+                                    )}
                                   </button>
                                 </div>
 

@@ -169,27 +169,92 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       });
 
+      // Mark any older unexecuted pending commands as timeout so only real ESP8266 PATCH sets status='executed'
       try {
         const supabase = getSupabaseServerClient();
         await supabase
           .from('device_commands')
-          .update({ status: 'executed', executed_at: nowIso })
+          .update({ status: 'timeout' })
           .eq('status', 'pending');
       } catch {
         // Ignore cleanup error
       }
 
-      const [cmdRes, appRes] = await Promise.all([
-        insertCommandInSupabase(command, 'set_ac'),
-        upsertApplianceInSupabase(updatedAppliance),
-      ]);
+      // Only insert pending command into device_commands first.
+      // ac_appliances will be updated AFTER ESP8266 confirms status === 'executed'!
+      const cmdRes = await insertCommandInSupabase(command, 'set_ac');
 
       return NextResponse.json({
-        ok: cmdRes.ok && appRes.ok,
-        persisted: cmdRes.ok && appRes.ok,
-        error: cmdRes.error || appRes.error,
+        ok: cmdRes.ok,
+        persisted: cmdRes.ok,
+        error: cmdRes.error,
         command,
         appliance: updatedAppliance,
+      });
+    }
+
+    // 1A. Check real-time ESP8266 execution status for a specific commandId
+    if (action === 'check_command_status') {
+      const { commandId, targetAppliance, markTimeout } = body as {
+        commandId: string;
+        targetAppliance?: ACAppliance;
+        markTimeout?: boolean;
+      };
+
+      if (!commandId) {
+        return NextResponse.json(
+          { error: 'commandId wajib diisi' },
+          { status: 400 }
+        );
+      }
+
+      const supabase = getSupabaseServerClient();
+      const { data: row, error } = await supabase
+        .from('device_commands')
+        .select('id,status,executed_at')
+        .eq('id', commandId)
+        .maybeSingle();
+
+      if (error) {
+        return NextResponse.json(
+          { ok: false, error: error.message, status: 'pending' },
+          { status: 500 }
+        );
+      }
+
+      const currentStatus = (row?.status as string) || 'pending';
+
+      if (currentStatus === 'executed') {
+        if (targetAppliance?.id && targetAppliance?.esp32Id) {
+          await upsertApplianceInSupabase({
+            ...targetAppliance,
+            lastUpdated: new Date().toISOString(),
+          });
+        }
+        return NextResponse.json({
+          ok: true,
+          commandId,
+          status: 'executed',
+          executedAt: row?.executed_at || new Date().toISOString(),
+        });
+      }
+
+      if (markTimeout && currentStatus === 'pending') {
+        await supabase
+          .from('device_commands')
+          .update({ status: 'timeout' })
+          .eq('id', commandId);
+        return NextResponse.json({
+          ok: true,
+          commandId,
+          status: 'timeout',
+        });
+      }
+
+      return NextResponse.json({
+        ok: true,
+        commandId,
+        status: currentStatus,
       });
     }
 
@@ -270,12 +335,12 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       });
 
-      // Clear any previous pending commands so ESP8266 executes the latest command immediately
+      // Mark older unexecuted pending commands as timeout so only real ESP8266 PATCH sets status='executed'
       try {
         const supabase = getSupabaseServerClient();
         await supabase
           .from('device_commands')
-          .update({ status: 'executed', executed_at: nowIso })
+          .update({ status: 'timeout' })
           .eq('status', 'pending');
       } catch {
         // Ignore cleanup error
@@ -362,11 +427,12 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       });
 
+      // Mark older unexecuted pending commands as timeout so only real ESP8266 PATCH sets status='executed'
       try {
         const supabase = getSupabaseServerClient();
         await supabase
           .from('device_commands')
-          .update({ status: 'executed', executed_at: nowIso })
+          .update({ status: 'timeout' })
           .eq('status', 'pending');
       } catch {
         // Ignore cleanup error

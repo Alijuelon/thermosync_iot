@@ -46,8 +46,12 @@ interface AutomaticScannerWizardProps {
   initialEsp32Id?: string;
   nowMs: number;
   onRefreshSync?: () => Promise<void>;
-  onTriggerLearnIr?: (esp32Id: string) => Promise<void>;
-  onTriggerStopLearnIr?: (esp32Id: string) => Promise<void>;
+  onTriggerLearnIr?: (
+    esp32Id: string
+  ) => Promise<{ ok: boolean; error?: string } | void>;
+  onTriggerStopLearnIr?: (
+    esp32Id: string
+  ) => Promise<{ ok: boolean; error?: string } | void>;
   onTriggerReplayIr?: (esp32Id: string, rawData?: string) => Promise<void>;
   onTriggerTestIrHardware?: (esp32Id: string) => Promise<void>;
   onSendTestIrSignal?: (params: {
@@ -168,7 +172,8 @@ export function AutomaticScannerWizard({
   const hasNewCodeDetected = Boolean(
     topNodeCode && topNodeCode.id !== baselineTopCodeId
   );
-  const effectiveIsListening = isListeningIr && !hasNewCodeDetected;
+  const effectiveIsListening =
+    selectedHubOnline && isListeningIr && !hasNewCodeDetected;
 
   // Automatically direct to "List & Tes Sinyal" as soon as a new remote signal is detected
   const effectiveWizardStep: ScannerWizardStep = hasNewCodeDetected
@@ -257,23 +262,26 @@ export function AutomaticScannerWizard({
     setWizardStep('list');
   };
 
-  // Activate 30s Remote Scan (learn_ir)
+  // Activate 30s Remote Scan (learn_ir) — strictly requires ESP8266 online and waits for ESP8266 confirmation
   const handleStartRemoteScan = async () => {
-    if (!activeNodeId || !onTriggerLearnIr) return;
+    if (!activeNodeId || !onTriggerLearnIr || !selectedHubOnline) return;
     setBaselineTopCodeId(topNodeCode?.id || '');
     setWizardStep('scan');
     setIsSaveModalOpen(false);
     setIsActivatingLearn(true);
-    setLearnFeedback('Mengaktifkan sensor pemindai remote...');
+    setLearnFeedback('');
     try {
-      await onTriggerLearnIr(activeNodeId);
+      const res = await onTriggerLearnIr(activeNodeId);
+      if (res && res.ok === false) {
+        setIsListeningIr(false);
+        setScanSecondsLeft(0);
+        setLearnFeedback(res.error || 'ESP8266 tidak merespons.');
+        return;
+      }
       setSelectedCodeId('');
       setCustomApplianceName(null);
       setIsListeningIr(true);
       setScanSecondsLeft(30);
-      setLearnFeedback(
-        'Mode scan aktif (30 detik) · Arahkan remote AC ke perangkat lalu tekan tombol'
-      );
     } finally {
       setIsActivatingLearn(false);
     }
@@ -281,16 +289,16 @@ export function AutomaticScannerWizard({
 
   // Stop 30s Remote Scan (stop_learn_ir)
   const handleStopRemoteScan = async () => {
-    setIsListeningIr(false);
-    setScanSecondsLeft(0);
     if (!activeNodeId || !onTriggerStopLearnIr) {
-      setLearnFeedback('Mode scan remote dihentikan.');
+      setIsListeningIr(false);
+      setScanSecondsLeft(0);
       return;
     }
     setIsStoppingLearn(true);
     try {
       await onTriggerStopLearnIr(activeNodeId);
-      setLearnFeedback('Mode scan remote dihentikan.');
+      setIsListeningIr(false);
+      setScanSecondsLeft(0);
     } finally {
       setIsStoppingLearn(false);
     }
@@ -306,12 +314,12 @@ export function AutomaticScannerWizard({
     }
   };
 
-  // Inline Tes ON / Tes OFF directly on a detected signal row
+  // Inline Tes ON / Tes OFF directly on a detected signal row — waits for real ESP8266 execution before confirming
   const handleQuickTestPower = async (
     item: LearnedIrCode,
     targetPower: boolean
   ) => {
-    if (!activeNodeId || !onSendTestIrSignal) return;
+    if (!activeNodeId || !onSendTestIrSignal || !selectedHubOnline) return;
     const matched = matchCapturedProtocolToProfile(
       item.protocol,
       item.bits,
@@ -321,11 +329,10 @@ export function AutomaticScannerWizard({
     setBaselineTopCodeId(topNodeCode?.id || '');
     setSelectedCodeId(item.id);
     setWizardStep('list');
-    setLastTestedPower(targetPower);
     const key = `${item.id}:${targetPower ? 'on' : 'off'}`;
     setTestingActionKey(key);
-    const actionLabel = targetPower ? 'Tes ON (24°C)' : 'Tes OFF';
-    setControlFeedback(`Mengirim ${actionLabel} (${matched.brand})...`);
+    const actionLabel = targetPower ? 'Tes ON' : 'Tes OFF';
+    setControlFeedback('');
     try {
       const res = await onSendTestIrSignal({
         esp32Id: activeNodeId,
@@ -339,10 +346,13 @@ export function AutomaticScannerWizard({
         swing: false,
         label: `${actionLabel} · ${matched.brand} (${matched.protocol})`,
       });
+      if (res.ok) {
+        setLastTestedPower(targetPower);
+      }
       setControlFeedback(
         res.ok
-          ? `${actionLabel} terkirim ke AC (${matched.brand}) · Klik Simpan jika AC merespons`
-          : res.error || 'Gagal mengirim sinyal tes ke AC'
+          ? `${actionLabel} (${matched.brand}) berhasil`
+          : res.error || 'Gagal mengirim sinyal'
       );
     } finally {
       setTestingActionKey(null);
@@ -390,7 +400,6 @@ export function AutomaticScannerWizard({
       return;
     }
     setIsApplyingExisting(true);
-    setControlFeedback(`Memperbarui ${primaryAppliance.name}...`);
     try {
       const res = await onApplyDynamicProtocol({
         esp32Id: activeNodeId,
@@ -406,11 +415,6 @@ export function AutomaticScannerWizard({
           swing: false,
         },
       });
-      setControlFeedback(
-        res.ok
-          ? `Kontrol ${primaryAppliance.name} berhasil diperbarui ke sinyal remote ini`
-          : res.error || 'Gagal memperbarui perangkat AC'
-      );
       if (res.ok) {
         setIsSaveModalOpen(false);
       }
@@ -449,74 +453,11 @@ export function AutomaticScannerWizard({
 
   return (
     <div className="space-y-4">
-      {/* Compact Header & Step Progress Indicator */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-50">
-            Scan Remote AC
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-            Pindai sinyal remote, langsung tes ON/OFF &amp; simpan dari daftar sinyal yang terdeteksi
-          </p>
-        </div>
-
-        {/* 3-Step Pill Progress Indicator */}
-        <div className="inline-flex items-center gap-1.5 rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-1.5 text-xs font-bold shadow-2xs self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={handleGoToScanStep}
-            className={`rounded-xl px-2.5 py-1 transition-colors flex items-center gap-1.5 ${
-              effectiveWizardStep === 'scan'
-                ? 'bg-emerald-500 text-zinc-950'
-                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
-            }`}
-          >
-            <span className="w-4 h-4 rounded-full bg-black/15 dark:bg-white/15 inline-flex items-center justify-center text-[10px]">
-              1
-            </span>
-            <span>Scanning</span>
-          </button>
-
-          <span className="text-slate-300 dark:text-zinc-700">→</span>
-
-          <button
-            type="button"
-            disabled={nodeLearnedCodes.length === 0}
-            onClick={handleGoToListStep}
-            className={`rounded-xl px-2.5 py-1 transition-colors flex items-center gap-1.5 disabled:opacity-40 ${
-              effectiveWizardStep === 'list' && !isSaveModalOpen
-                ? 'bg-emerald-500 text-zinc-950'
-                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
-            }`}
-          >
-            <span className="w-4 h-4 rounded-full bg-black/15 dark:bg-white/15 inline-flex items-center justify-center text-[10px]">
-              2
-            </span>
-            <span>List &amp; Tes Sinyal ({nodeLearnedCodes.length})</span>
-          </button>
-
-          <span className="text-slate-300 dark:text-zinc-700">→</span>
-
-          <button
-            type="button"
-            disabled={!activeMatchedProfile}
-            onClick={() => {
-              if (activeCapture) {
-                handleOpenSaveModalForItem(activeCapture);
-              }
-            }}
-            className={`rounded-xl px-2.5 py-1 transition-colors flex items-center gap-1.5 disabled:opacity-40 ${
-              isSaveModalOpen
-                ? 'bg-emerald-500 text-zinc-950'
-                : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
-            }`}
-          >
-            <span className="w-4 h-4 rounded-full bg-black/15 dark:bg-white/15 inline-flex items-center justify-center text-[10px]">
-              3
-            </span>
-            <span>Simpan</span>
-          </button>
-        </div>
+      {/* Compact Header */}
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-50">
+          Scan Remote AC
+        </h1>
       </div>
 
       {/* Compact Device Status Strip */}
@@ -549,18 +490,8 @@ export function AutomaticScannerWizard({
                     : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/25'
                 }`}
               >
-                {selectedHubOnline ? 'Terhubung' : 'Terputus'}
+                {selectedHubOnline ? 'Online' : 'Offline'}
               </span>
-              {selectedHub && (
-                <span className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                  · {[
-                    selectedHub.wifiSsid ? `WiFi ${selectedHub.wifiSsid}` : null,
-                    `Aktif ${formatLastSeenLabel(selectedHub.lastSeen, nowMs)}`,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </span>
-              )}
             </div>
           </div>
         </div>
@@ -608,7 +539,7 @@ export function AutomaticScannerWizard({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
             transition={{ duration: 0.16 }}
-            className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-5 sm:p-7 flex flex-col items-center justify-center text-center shadow-sm"
+            className="rounded-3xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900/90 p-6 sm:p-8 flex flex-col items-center justify-center text-center shadow-sm"
           >
             <div className="relative w-28 h-28 flex items-center justify-center">
               {effectiveIsListening ? (
@@ -634,57 +565,59 @@ export function AutomaticScannerWizard({
                   />
                 </>
               ) : (
-                <div className="absolute w-22 h-22 rounded-full border border-sky-500/25 bg-sky-500/5" />
+                <div
+                  className={`absolute w-22 h-22 rounded-full border ${
+                    selectedHubOnline
+                      ? 'border-sky-500/25 bg-sky-500/5'
+                      : 'border-rose-500/25 bg-rose-500/5'
+                  }`}
+                />
               )}
 
               <div
                 className={`relative z-10 w-13 h-13 rounded-full flex items-center justify-center shadow-lg ${
-                  effectiveIsListening
+                  !selectedHubOnline
+                    ? 'bg-rose-500/15 text-rose-500 shadow-none'
+                    : effectiveIsListening
                     ? 'bg-emerald-500 text-zinc-950 shadow-emerald-500/30'
                     : 'bg-sky-500 text-white shadow-sky-500/30'
                 }`}
               >
-                <Radio className="w-6 h-6" />
+                {selectedHubOnline ? (
+                  <Radio className="w-6 h-6" />
+                ) : (
+                  <WifiOff className="w-6 h-6" />
+                )}
               </div>
             </div>
 
-            <div className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 px-3 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  effectiveIsListening
-                    ? 'bg-emerald-500 animate-ping'
-                    : 'bg-sky-500'
-                }`}
-              />
-              <span>
-                {effectiveIsListening
-                  ? `Memindai Sinyal Remote (${scanSecondsLeft} dtk)`
-                  : 'Siap Memindai Remote AC'}
-              </span>
-            </div>
-
-            <h2 className="mt-2 text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-100">
-              Arahkan Remote AC ke Perangkat Lalu Tekan Tombol Power
+            <h2 className="mt-3 text-base sm:text-lg font-bold text-slate-900 dark:text-zinc-100">
+              {!selectedHubOnline
+                ? 'Perangkat Offline'
+                : effectiveIsListening
+                ? `Memindai Remote (${scanSecondsLeft}s)`
+                : 'Arahkan Remote Lalu Tekan Power'}
             </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400 max-w-md">
-              Begitu sinyal remote terdeteksi oleh ESP8266, Anda akan langsung
-              diarahkan ke daftar sinyal untuk tes ON/OFF dan menyimpan AC.
-            </p>
 
             <div className="mt-4 w-full max-w-md flex flex-col sm:flex-row items-center justify-center gap-2.5">
               {!effectiveIsListening ? (
                 <button
                   type="button"
-                  disabled={!activeNodeId || isActivatingLearn}
+                  disabled={!activeNodeId || !selectedHubOnline || isActivatingLearn}
                   onClick={() => void handleStartRemoteScan()}
-                  className="w-full sm:flex-1 h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs sm:text-sm font-bold disabled:opacity-45 transition-colors shadow-sm shadow-emerald-500/20"
+                  className="w-full sm:flex-1 h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs sm:text-sm font-bold disabled:opacity-45 disabled:cursor-not-allowed transition-colors shadow-sm shadow-emerald-500/20"
                 >
                   {isActivatingLearn ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Menunggu ESP...</span>
+                    </>
                   ) : (
-                    <Radio className="w-4 h-4" />
+                    <>
+                      <Radio className="w-4 h-4" />
+                      <span>Mulai Scan</span>
+                    </>
                   )}
-                  <span>Mulai Scan Remote (30 Detik)</span>
                 </button>
               ) : (
                 <button
@@ -694,11 +627,16 @@ export function AutomaticScannerWizard({
                   className="w-full sm:flex-1 h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-bold disabled:opacity-45 transition-colors shadow-sm"
                 >
                   {isStoppingLearn ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Menunggu ESP...</span>
+                    </>
                   ) : (
-                    <Square className="w-4 h-4" />
+                    <>
+                      <Square className="w-4 h-4" />
+                      <span>Hentikan ({scanSecondsLeft}s)</span>
+                    </>
                   )}
-                  <span>Hentikan Scan ({scanSecondsLeft}d)</span>
                 </button>
               )}
 
@@ -708,14 +646,14 @@ export function AutomaticScannerWizard({
                   onClick={handleGoToListStep}
                   className="w-full sm:w-auto h-11 inline-flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:border-sky-500/40 px-4 text-xs font-bold text-slate-700 dark:text-zinc-200 transition-colors whitespace-nowrap"
                 >
-                  <span>Buka List &amp; Tes Sinyal ({nodeLearnedCodes.length})</span>
+                  <span>List Sinyal ({nodeLearnedCodes.length})</span>
                   <ArrowRight className="w-3.5 h-3.5 text-sky-500" />
                 </button>
               )}
             </div>
 
             {learnFeedback && (
-              <p className="mt-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              <p className="mt-2.5 text-xs font-medium text-rose-600 dark:text-rose-400">
                 {learnFeedback}
               </p>
             )}
@@ -741,11 +679,9 @@ export function AutomaticScannerWizard({
                   <ArrowLeft className="w-3.5 h-3.5 text-sky-500" />
                   <span>Scan Baru</span>
                 </button>
-                <div>
-                  <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-50">
-                    Daftar Sinyal Terdeteksi ({nodeLearnedCodes.length})
-                  </h2>
-                </div>
+                <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-zinc-50">
+                  Sinyal Terdeteksi ({nodeLearnedCodes.length})
+                </h2>
               </div>
 
               {controlFeedback && (
@@ -843,36 +779,54 @@ export function AutomaticScannerWizard({
                           <>
                             <button
                               type="button"
-                              disabled={!activeNodeId || Boolean(testingActionKey)}
+                              disabled={
+                                !activeNodeId ||
+                                !selectedHubOnline ||
+                                Boolean(testingActionKey)
+                              }
                               onClick={() =>
                                 void handleQuickTestPower(item, true)
                               }
-                              className="h-8 inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 disabled:opacity-45 transition-colors"
+                              className="h-8 inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 px-2.5 text-xs font-bold text-emerald-700 dark:text-emerald-300 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                               title="Tes Nyalakan AC (24°C Cool)"
                             >
                               {isTestingOn ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Menunggu ESP...</span>
+                                </>
                               ) : (
-                                <Power className="w-3.5 h-3.5" />
+                                <>
+                                  <Power className="w-3.5 h-3.5" />
+                                  <span>Tes ON</span>
+                                </>
                               )}
-                              <span>Tes ON</span>
                             </button>
 
                             <button
                               type="button"
-                              disabled={!activeNodeId || Boolean(testingActionKey)}
+                              disabled={
+                                !activeNodeId ||
+                                !selectedHubOnline ||
+                                Boolean(testingActionKey)
+                              }
                               onClick={() =>
                                 void handleQuickTestPower(item, false)
                               }
-                              className="h-8 inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-400 px-2.5 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 transition-colors"
+                              className="h-8 inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-400 px-2.5 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                               title="Tes Matikan AC"
                             >
                               {isTestingOff ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Menunggu ESP...</span>
+                                </>
                               ) : (
-                                <PowerOff className="w-3.5 h-3.5" />
+                                <>
+                                  <PowerOff className="w-3.5 h-3.5" />
+                                  <span>Tes OFF</span>
+                                </>
                               )}
-                              <span>Tes OFF</span>
                             </button>
 
                             <button

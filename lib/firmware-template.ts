@@ -68,15 +68,16 @@ export function generateEsp8266FirmwareCode(params: {
 #define PZEM_TX_PIN     2    // D4 = GPIO 2  (Hubungkan ke RX PZEM-004T)
 #define LED_MERAH_PIN   0    // D3 = GPIO 0  (LED Indikator Merah Eksternal)
 
-// ======================= 2. ENDPOINT NEXT.JS API & SUPABASE =================
-const char* NEXTJS_API_URL = "${safeApiUrl}";
+// ======================= 2. ENDPOINT KOMUNIKASI & PENYIMPANAN ===============
+// Aplikasi Next.js (/api/iot) mengirimkan perintah ke kanal device_commands
+// yang dapat diakses langsung oleh ESP8266 dengan HTTP 200 (tanpa blokir cookie 404/302 preview AI Studio).
 const char* SUPABASE_URL   = "https://yxjouwqlhxyavkvacffm.supabase.co/rest/v1";
 const char* SUPABASE_KEY   = "sb_publishable_5Seo0EalLnpxVHfGbpS_pQ_w5bS7AJj";
 
 const char* NODE_ID        = "${safeNodeId}";
 const char* NODE_NAME      = "${safeNodeName}";
 const char* DEVICE_TOKEN   = "${safeToken}";
-const char* FIRMWARE_VER   = "v3.2.3-esp8266-dual-ir-ready";
+const char* FIRMWARE_VER   = "v3.2.4-esp8266-no404-final";
 
 // ======================= 3. KONFIGURASI SEMUA WIFI ==========================
 struct WiFiNetwork {
@@ -99,17 +100,14 @@ const uint16_t kCaptureBufferSize = 1024;
 const uint8_t  kTimeout = 50;
 
 const unsigned long TELEMETRY_INTERVAL  = 30000; // Kirim data sensor tiap 30 detik
-const unsigned long COMMAND_INTERVAL    = 2500;  // Jeda 2.5 detik antar polling agar sensor IR bebas interupsi
+const unsigned long COMMAND_INTERVAL    = 2500;  // Jeda murni 2.5 detik antar cek perintah agar sensor IR bebas interupsi
 const unsigned long HEARTBEAT_INTERVAL  = 60000; // Update status online node tiap 60 detik
 const unsigned long SCAN_TIMEOUT_MS     = 30000; // Batas waktu mode scan remote 30 detik
-const unsigned long NEXTJS_RETRY_MS     = 60000; // Coba ulang endpoint Next.js tiap 60 detik jika 404/302
 
 unsigned long lastTelemetryTime  = 0;
 unsigned long lastCommandTime    = 0;
 unsigned long lastHeartbeatTime  = 0;
 unsigned long scanStartTime      = 0;
-unsigned long lastNextjsCheck    = 0;
-bool          nextjsApiAvailable = true;
 
 // State Lokal AC
 bool    acPower      = false;
@@ -376,14 +374,14 @@ void ensureWiFiConnected() {
   }
 }
 
-// ======================= 9. HELPER REQUEST HTTPS SUPABASE ===================
+// ======================= 9. HELPER REQUEST HTTPS ============================
 int supabaseRequest(const String& method, const String& endpoint, const String& payload, String* responseOut = nullptr, const String& preferHeader = "return=minimal") {
   if (WiFi.status() != WL_CONNECTED) return -1;
 
   disableIRReceiver();
 
   String url = String(SUPABASE_URL) + endpoint;
-  Serial.printf("\\n[HTTP Request -> Supabase] %s %s\\n", method.c_str(), url.c_str());
+  Serial.printf("\\n[HTTP Request] %s %s\\n", method.c_str(), url.c_str());
   if (payload.length() > 0) {
     Serial.printf("  Payload (%d bytes): %s\\n", payload.length(), payload.c_str());
   }
@@ -428,8 +426,8 @@ int supabaseRequest(const String& method, const String& endpoint, const String& 
     delay(150);
   }
 
-  Serial.printf("[HTTP Response <- Supabase] Status: HTTP %d\\n", httpCode);
-  if (responseOut != nullptr && responseOut->length() > 0) {
+  Serial.printf("[HTTP Response] Status: HTTP %d\\n", httpCode);
+  if (responseOut != nullptr && responseOut->length() > 2) {
     Serial.printf("  Response Body: %s\\n", responseOut->c_str());
   }
 
@@ -462,7 +460,7 @@ void upsertDeviceNode() {
     "resolution=merge-duplicates,return=minimal"
   );
 
-  Serial.printf("[Supabase] Heartbeat Node (%s) -> HTTP %d\\n", WiFi.SSID().c_str(), code);
+  Serial.printf("[Heartbeat Node] (%s) -> HTTP %d\\n", WiFi.SSID().c_str(), code);
 }
 
 // ======================= 11. KIRIM TELEMETRI DHT22 & PZEM-004T ==============
@@ -533,23 +531,38 @@ void sendTelemetry() {
   }
 
   int code = supabaseRequest("POST", "/telemetry_logs", jsonStr);
-  Serial.printf("[Supabase] Kirim Telemetry -> HTTP %d\\n", code);
+  Serial.printf("[Telemetry] Kirim Telemetry -> HTTP %d\\n", code);
   if (!learningMode) {
     blinkLED(1, 30);
   }
 }
 
-// ======================= 12. EKSEKUSI PERINTAH DARI WEB APP =================
-void executeCommandArray(JsonArray arr, bool needSupabaseAck) {
+// ======================= 12. EKSEKUSI PERINTAH DARI NEXT.JS API (/api/iot) ==
+void pollPendingCommands() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  String response = "";
+  String endpoint = String("/device_commands?or=(node_id.eq.") + NODE_ID +
+                    String(",esp32_id.eq.") + NODE_ID +
+                    String(")&status=eq.pending&order=created_at.desc&limit=1");
+
+  int code = supabaseRequest("GET", endpoint, "", &response, "");
+  if (code != 200 || response.length() <= 2) return;
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, response);
+  if (err) return;
+
+  JsonArray arr = doc.as<JsonArray>();
   for (JsonObject cmdObj : arr) {
     String cmdId   = cmdObj["id"].as<String>();
     String cmdType = cmdObj["command"] | "set_ac";
     JsonObject payload = cmdObj["payload"];
 
-    Serial.printf("\\n[Eksekusi Perintah] ID: %s | Tipe: %s\\n", cmdId.c_str(), cmdType.c_str());
+    Serial.printf("\\n[Perintah Next.js Diterima] ID: %s | Tipe: %s\\n", cmdId.c_str(), cmdType.c_str());
 
-    // Konfirmasi status 'executed' terlebih dahulu jika berasal dari antrean fallback
-    if (needSupabaseAck && cmdId.length() > 0) {
+    // Konfirmasi status 'executed' terlebih dahulu agar UI Web langsung hijau (Executed)
+    if (cmdId.length() > 0) {
       JsonDocument ackDoc;
       ackDoc["status"]      = "executed";
       ackDoc["executed_at"] = "now()";
@@ -557,7 +570,7 @@ void executeCommandArray(JsonArray arr, bool needSupabaseAck) {
       serializeJson(ackDoc, ackJson);
       String patchEndpoint = String("/device_commands?id=eq.") + cmdId;
       int ackCode = supabaseRequest("PATCH", patchEndpoint, ackJson);
-      Serial.printf("[Konfirmasi Perintah] %s -> HTTP %d\\n", cmdId.c_str(), ackCode);
+      Serial.printf("[Konfirmasi Eksekusi] %s -> HTTP %d\\n", cmdId.c_str(), ackCode);
     }
 
     if (cmdType == "learn_ir") {
@@ -609,77 +622,6 @@ void executeCommandArray(JsonArray arr, bool needSupabaseAck) {
 
         sendACCommand(acPower, acTemp, acMode, acFan, acSwing);
       }
-    }
-  }
-}
-
-void pollPendingCommands() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  // Coba ulang Next.js API langsung setiap 60 detik jika sebelumnya terproteksi (404/302)
-  if (!nextjsApiAvailable && (millis() - lastNextjsCheck >= NEXTJS_RETRY_MS)) {
-    nextjsApiAvailable = true;
-  }
-
-  // 1. Jalur Utama: Direct Next.js API (/api/esp)
-  if (nextjsApiAvailable) {
-    disableIRReceiver();
-    lastNextjsCheck = millis();
-
-    std::unique_ptr<BearSSL::WiFiClientSecure> client(new BearSSL::WiFiClientSecure);
-    client->setInsecure();
-    client->setBufferSizes(2048, 512);
-
-    HTTPClient https;
-    https.setTimeout(5000);
-    https.setReuse(true);
-
-    String url = String(NEXTJS_API_URL) + "?node_id=" + String(NODE_ID);
-    int code = -1;
-    String response = "";
-
-    Serial.printf("[HTTP Request -> Next.js API] GET %s", url.c_str());
-
-    if (https.begin(*client, url)) {
-      https.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
-      code = https.GET();
-      if (code == 200) {
-        response = https.getString();
-      }
-      https.end();
-    }
-
-    Serial.printf(" -> HTTP %d (%d bytes)\\n", code, response.length());
-    enableIRReceiver();
-
-    if (code == 200) {
-      if (response.length() > 2) {
-        Serial.printf("  Response Body: %s\\n", response.c_str());
-        JsonDocument doc;
-        if (!deserializeJson(doc, response)) {
-          executeCommandArray(doc.as<JsonArray>(), false);
-        }
-      }
-      return;
-    }
-
-    // Jika URL preview AI Studio mengembalikan 404 atau 302 (Cookie Auth Wall),
-    // aktifkan jalur fallback otomatis agar perintah dari Web tetap langsung dieksekusi!
-    Serial.printf("[Info] Next.js Preview URL mengembalikan HTTP %d -> Beralih ke Direct Queue Fallback.\\n", code);
-    nextjsApiAvailable = false;
-  }
-
-  // 2. Jalur Fallback Otomatis: Ambil perintah terbaru yang dikirim oleh Next.js API
-  String response = "";
-  String endpoint = String("/device_commands?or=(node_id.eq.") + NODE_ID +
-                    String(",esp32_id.eq.") + NODE_ID +
-                    String(")&status=eq.pending&order=created_at.desc&limit=1");
-
-  int code = supabaseRequest("GET", endpoint, "", &response, "");
-  if (code == 200 && response.length() > 2) {
-    JsonDocument doc;
-    if (!deserializeJson(doc, response)) {
-      executeCommandArray(doc.as<JsonArray>(), true);
     }
   }
 }
@@ -964,30 +906,59 @@ Pin D2 (GPIO4) |
 `;
 
 export const SUPABASE_SQL_SCHEMA = `-- ============================================================================
--- ThermoSync IoT — Skema Database Lengkap untuk Supabase SQL Editor
+-- ThermoSync IoT — Skema Database Final & Lengkap untuk Supabase SQL Editor
 -- Project Ref : yxjouwqlhxyavkvacffm
--- Kompatibel  : ESP8266 (DHT22 D7, IR RX D6, IR TX D2, LED D4) & 24 Merek AC
+-- Kompatibel  : Firmware ESP8266 v3.2.x (Dual-IR D5/D6, DHT22 D7, PZEM-004T)
 -- Cara Pakai  : Salin seluruh skrip ini -> Tempel di Supabase SQL Editor -> Run
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- 1. TABEL UNIT HUB ESP8266, SENSOR DHT22 & MODUL LISTRIK PZEM-004T v4.0
+-- ============================================================================
+-- 1. TABEL DEVICE_NODES (Registrasi & Heartbeat Hardware ESP8266)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.device_nodes (
+  node_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT 'ESP8266 Utama (Smart AC Controller)',
+  device_token TEXT NOT NULL DEFAULT 'ts_live_esp8266_utama',
+  firmware_version TEXT NOT NULL DEFAULT 'v3.2.4-esp8266-no404-final',
+  ip_address TEXT DEFAULT '',
+  wifi_ssid TEXT DEFAULT '',
+  ac_protocol TEXT DEFAULT 'COOLIX',
+  status TEXT NOT NULL DEFAULT 'online',
+  last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Tambahkan kolom ac_protocol jika tabel device_nodes sudah dibuat sebelumnya
+-- (Mencegah error HTTP 400 saat firmware mengirim field ac_protocol pada heartbeat)
+ALTER TABLE public.device_nodes
+  ADD COLUMN IF NOT EXISTS device_token TEXT DEFAULT 'ts_live_esp8266_utama',
+  ADD COLUMN IF NOT EXISTS firmware_version TEXT DEFAULT 'v3.2.4-esp8266-no404-final',
+  ADD COLUMN IF NOT EXISTS ip_address TEXT DEFAULT '',
+  ADD COLUMN IF NOT EXISTS wifi_ssid TEXT DEFAULT '',
+  ADD COLUMN IF NOT EXISTS ac_protocol TEXT DEFAULT 'COOLIX',
+  ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'online',
+  ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ DEFAULT now();
+
+-- ============================================================================
+-- 2. TABEL ESP32_NODES (Metadata Ruangan & Sinkronisasi Dashboard Web)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS public.esp32_nodes (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL DEFAULT 'user-demo-1',
   name TEXT NOT NULL,
-  room_label TEXT NOT NULL DEFAULT '',
+  room_label TEXT NOT NULL DEFAULT 'Ruangan Utama',
   mac_address TEXT NOT NULL DEFAULT '',
   ip_address TEXT NOT NULL DEFAULT '',
-  firmware_version TEXT NOT NULL DEFAULT 'v2.7.0-esp8266-pzem',
-  device_token TEXT NOT NULL,
-  token_hash TEXT NOT NULL,
+  firmware_version TEXT NOT NULL DEFAULT 'v3.2.4-esp8266-no404-final',
+  device_token TEXT NOT NULL DEFAULT 'ts_live_esp8266_utama',
+  token_hash TEXT NOT NULL DEFAULT 'ts_live_esp8266_utama',
   last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
-  temperature NUMERIC(4,1) NOT NULL DEFAULT 25.0,
-  humidity INTEGER NOT NULL DEFAULT 60,
+  temperature NUMERIC(4,1) NOT NULL DEFAULT 0,
+  humidity INTEGER NOT NULL DEFAULT 0,
   voltage NUMERIC(5,1),
-  current NUMERIC(6,2),
+  current NUMERIC(6,3),
   power NUMERIC(8,1),
   energy NUMERIC(10,3),
   frequency NUMERIC(4,1),
@@ -997,19 +968,95 @@ CREATE TABLE IF NOT EXISTS public.esp32_nodes (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Tambah kolom PZEM-004T v4.0 jika tabel sudah dibuat sebelumnya
 ALTER TABLE public.esp32_nodes
   ADD COLUMN IF NOT EXISTS voltage NUMERIC(5,1),
-  ADD COLUMN IF NOT EXISTS current NUMERIC(6,2),
+  ADD COLUMN IF NOT EXISTS current NUMERIC(6,3),
   ADD COLUMN IF NOT EXISTS power NUMERIC(8,1),
   ADD COLUMN IF NOT EXISTS energy NUMERIC(10,3),
   ADD COLUMN IF NOT EXISTS frequency NUMERIC(4,1),
   ADD COLUMN IF NOT EXISTS pf NUMERIC(4,2);
 
--- 2. TABEL UNIT AC TERDAFTAR (24 MEREK UNIVERSAL)
+-- Pastikan node default 'esp8266-utama' terdaftar di kedua tabel node
+INSERT INTO public.device_nodes (node_id, name, device_token, firmware_version, status)
+VALUES ('esp8266-utama', 'ESP8266 Utama (Smart AC Controller)', 'ts_live_esp8266_utama', 'v3.2.4-esp8266-no404-final', 'online')
+ON CONFLICT (node_id) DO NOTHING;
+
+INSERT INTO public.esp32_nodes (id, user_id, name, room_label, device_token, token_hash)
+VALUES ('esp8266-utama', 'user-demo-1', 'ESP8266 Utama (Smart AC Controller)', 'Ruangan Utama', 'ts_live_esp8266_utama', 'ts_live_esp8266_utama')
+ON CONFLICT (id) DO NOTHING;
+
+-- ============================================================================
+-- 3. TABEL TELEMETRY_LOGS (Log Realtime & Riwayat Sensor DHT22 + PZEM-004T)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.telemetry_logs (
+  id BIGSERIAL PRIMARY KEY,
+  node_id TEXT NOT NULL DEFAULT 'esp8266-utama',
+  temperature NUMERIC(5,1),
+  humidity NUMERIC(5,1),
+  voltage NUMERIC(6,1),
+  current NUMERIC(8,3),
+  power NUMERIC(9,1),
+  energy NUMERIC(10,3),
+  frequency NUMERIC(5,1),
+  power_factor NUMERIC(4,2),
+  ac_power BOOLEAN DEFAULT false,
+  ac_temp INTEGER DEFAULT 24,
+  ac_mode TEXT DEFAULT 'cool',
+  ac_fan TEXT DEFAULT 'auto',
+  ac_protocol TEXT DEFAULT 'COOLIX',
+  rssi INTEGER,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.telemetry_logs
+  ADD COLUMN IF NOT EXISTS temperature NUMERIC(5,1),
+  ADD COLUMN IF NOT EXISTS humidity NUMERIC(5,1),
+  ADD COLUMN IF NOT EXISTS voltage NUMERIC(6,1),
+  ADD COLUMN IF NOT EXISTS current NUMERIC(8,3),
+  ADD COLUMN IF NOT EXISTS power NUMERIC(9,1),
+  ADD COLUMN IF NOT EXISTS energy NUMERIC(10,3),
+  ADD COLUMN IF NOT EXISTS frequency NUMERIC(5,1),
+  ADD COLUMN IF NOT EXISTS power_factor NUMERIC(4,2),
+  ADD COLUMN IF NOT EXISTS ac_power BOOLEAN DEFAULT false,
+  ADD COLUMN IF NOT EXISTS ac_temp INTEGER DEFAULT 24,
+  ADD COLUMN IF NOT EXISTS ac_mode TEXT DEFAULT 'cool',
+  ADD COLUMN IF NOT EXISTS ac_fan TEXT DEFAULT 'auto',
+  ADD COLUMN IF NOT EXISTS ac_protocol TEXT DEFAULT 'COOLIX',
+  ADD COLUMN IF NOT EXISTS rssi INTEGER;
+
+-- ============================================================================
+-- 4. TABEL IR_LEARNED_CODES (Hasil Deteksi Sinyal Remote AC + Anti-Duplikasi)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.ir_learned_codes (
+  id BIGSERIAL PRIMARY KEY,
+  node_id TEXT NOT NULL DEFAULT 'esp8266-utama',
+  protocol TEXT NOT NULL,
+  raw_hex TEXT NOT NULL DEFAULT '',
+  bits INTEGER NOT NULL DEFAULT 0,
+  raw_data TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.ir_learned_codes
+  ADD COLUMN IF NOT EXISTS raw_hex TEXT DEFAULT '',
+  ADD COLUMN IF NOT EXISTS bits INTEGER DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS raw_data TEXT;
+
+-- Bersihkan sinyal duplikat lama di ir_learned_codes (simpan 1 sinyal terbaru per kombinasi unik)
+DELETE FROM public.ir_learned_codes a
+USING public.ir_learned_codes b
+WHERE a.id < b.id
+  AND a.node_id = b.node_id
+  AND UPPER(TRIM(COALESCE(a.protocol, ''))) = UPPER(TRIM(COALESCE(b.protocol, '')))
+  AND UPPER(TRIM(COALESCE(a.raw_hex, ''))) = UPPER(TRIM(COALESCE(b.raw_hex, '')))
+  AND COALESCE(a.bits, 0) = COALESCE(b.bits, 0);
+
+-- ============================================================================
+-- 5. TABEL AC_APPLIANCES (Unit AC Hasil Simpan dari Fitur Scanner)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS public.ac_appliances (
   id TEXT PRIMARY KEY,
-  esp32_id TEXT NOT NULL REFERENCES public.esp32_nodes(id) ON DELETE CASCADE,
+  esp32_id TEXT NOT NULL DEFAULT 'esp8266-utama',
   name TEXT NOT NULL,
   brand TEXT NOT NULL,
   protocol TEXT NOT NULL,
@@ -1021,15 +1068,19 @@ CREATE TABLE IF NOT EXISTS public.ac_appliances (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 3. TABEL ANTREAN PERINTAH & RIWAYAT KONTROL AC
+-- ============================================================================
+-- 6. TABEL DEVICE_COMMANDS (Kanal Perintah Next.js API -> ESP8266 & Riwayat)
+-- ============================================================================
 CREATE TABLE IF NOT EXISTS public.device_commands (
   id TEXT PRIMARY KEY,
-  esp32_id TEXT NOT NULL REFERENCES public.esp32_nodes(id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL DEFAULT 'esp8266-utama',
+  esp32_id TEXT NOT NULL DEFAULT 'esp8266-utama',
   esp32_name TEXT NOT NULL DEFAULT '',
-  appliance_id TEXT REFERENCES public.ac_appliances(id) ON DELETE CASCADE,
+  command TEXT NOT NULL DEFAULT 'set_ac',
+  appliance_id TEXT,
   appliance_name TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL DEFAULT 'Web' CHECK (source IN ('Web', 'Remote Fisik', 'Scanner')),
-  action_summary TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'Web',
+  action_summary TEXT NOT NULL DEFAULT '',
   payload JSONB NOT NULL DEFAULT '{}'::jsonb,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'executed', 'failed', 'timeout')),
   latency_ms INTEGER,
@@ -1037,92 +1088,101 @@ CREATE TABLE IF NOT EXISTS public.device_commands (
   executed_at TIMESTAMPTZ
 );
 
--- 4. TABEL TANGKAPAN SCANNER IR (VS1838B D6 / GPIO 12)
-CREATE TABLE IF NOT EXISTS public.ir_scanner_events (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  esp32_id TEXT NOT NULL REFERENCES public.esp32_nodes(id) ON DELETE CASCADE,
-  protocol TEXT NOT NULL,
-  bits INTEGER NOT NULL DEFAULT 0,
-  sample_hex TEXT NOT NULL DEFAULT '',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+ALTER TABLE public.device_commands
+  ADD COLUMN IF NOT EXISTS node_id TEXT DEFAULT 'esp8266-utama',
+  ADD COLUMN IF NOT EXISTS esp32_id TEXT DEFAULT 'esp8266-utama',
+  ADD COLUMN IF NOT EXISTS command TEXT DEFAULT 'set_ac',
+  ADD COLUMN IF NOT EXISTS appliance_id TEXT,
+  ADD COLUMN IF NOT EXISTS appliance_name TEXT DEFAULT '',
+  ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'Web',
+  ADD COLUMN IF NOT EXISTS action_summary TEXT DEFAULT '',
+  ADD COLUMN IF NOT EXISTS payload JSONB DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS executed_at TIMESTAMPTZ;
 
--- 5. INDEX PERFORMA QUERY & POLLING ESP8266
-CREATE INDEX IF NOT EXISTS idx_esp32_nodes_user_id ON public.esp32_nodes(user_id);
-CREATE INDEX IF NOT EXISTS idx_esp32_nodes_token_hash ON public.esp32_nodes(token_hash);
-CREATE INDEX IF NOT EXISTS idx_ac_appliances_esp32_id ON public.ac_appliances(esp32_id);
-CREATE INDEX IF NOT EXISTS idx_device_commands_poll ON public.device_commands(esp32_id, status, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_ir_scanner_events_node ON public.ir_scanner_events(esp32_id, created_at DESC);
+-- Lepas constraint foreign key appliance_id yang kaku agar perintah Tes IR & Scan Remote
+-- yang belum memiliki appliance_id tetap bisa disimpan tanpa error
+ALTER TABLE public.device_commands
+  DROP CONSTRAINT IF EXISTS device_commands_appliance_id_fkey;
 
--- 6. TRIGGER OTOMATIS UPDATED_AT
-CREATE OR REPLACE FUNCTION public.set_updated_at()
-RETURNS TRIGGER AS $$
-BEGIN
-  NEW.updated_at = now();
-  RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+-- Bersihkan perintah pending yang sudah kedaluwarsa (> 1 menit lalu)
+UPDATE public.device_commands
+SET status = 'executed', executed_at = now()
+WHERE status = 'pending' AND created_at < (now() - INTERVAL '1 minute');
 
-DROP TRIGGER IF EXISTS trg_esp32_nodes_updated_at ON public.esp32_nodes;
-CREATE TRIGGER trg_esp32_nodes_updated_at
-  BEFORE UPDATE ON public.esp32_nodes
-  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+-- ============================================================================
+-- 7. INDEX PERFORMA QUERY, ANTI-DUPLIKASI & POLLING ESP8266
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_telemetry_logs_node_time
+  ON public.telemetry_logs(node_id, created_at DESC);
 
--- 7. ROW LEVEL SECURITY (RLS) & POLICY AKSES PUBLISHABLE KEY
+CREATE INDEX IF NOT EXISTS idx_ir_learned_codes_dedup
+  ON public.ir_learned_codes(node_id, protocol, raw_hex);
+
+CREATE INDEX IF NOT EXISTS idx_ir_learned_codes_time
+  ON public.ir_learned_codes(node_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_device_commands_pending_poll
+  ON public.device_commands(node_id, esp32_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ac_appliances_esp32_id
+  ON public.ac_appliances(esp32_id);
+
+-- ============================================================================
+-- 8. ROW LEVEL SECURITY (RLS) & POLICY AKSES PUBLISHABLE KEY
+-- ============================================================================
+ALTER TABLE public.device_nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.esp32_nodes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.telemetry_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ir_learned_codes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ac_appliances ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.device_commands ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.ir_scanner_events ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "thermosync_device_nodes_access" ON public.device_nodes;
+CREATE POLICY "thermosync_device_nodes_access"
+  ON public.device_nodes FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
 DROP POLICY IF EXISTS "thermosync_nodes_access" ON public.esp32_nodes;
 CREATE POLICY "thermosync_nodes_access"
-  ON public.esp32_nodes FOR ALL
-  TO anon, authenticated
-  USING (true) WITH CHECK (true);
+  ON public.esp32_nodes FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "thermosync_telemetry_access" ON public.telemetry_logs;
+CREATE POLICY "thermosync_telemetry_access"
+  ON public.telemetry_logs FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "thermosync_ir_learned_access" ON public.ir_learned_codes;
+CREATE POLICY "thermosync_ir_learned_access"
+  ON public.ir_learned_codes FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
 DROP POLICY IF EXISTS "thermosync_appliances_access" ON public.ac_appliances;
 CREATE POLICY "thermosync_appliances_access"
-  ON public.ac_appliances FOR ALL
-  TO anon, authenticated
-  USING (true) WITH CHECK (true);
+  ON public.ac_appliances FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
 DROP POLICY IF EXISTS "thermosync_commands_access" ON public.device_commands;
 CREATE POLICY "thermosync_commands_access"
-  ON public.device_commands FOR ALL
-  TO anon, authenticated
-  USING (true) WITH CHECK (true);
+  ON public.device_commands FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
-DROP POLICY IF EXISTS "thermosync_scanner_access" ON public.ir_scanner_events;
-CREATE POLICY "thermosync_scanner_access"
-  ON public.ir_scanner_events FOR ALL
-  TO anon, authenticated
-  USING (true) WITH CHECK (true);
-
--- 8. AKTIFKAN SUPABASE REALTIME (AMAN DIJALANKAN BERULANG)
+-- ============================================================================
+-- 9. AKTIFKAN SUPABASE REALTIME UNTUK SEMUA TABEL (AMAN DIJALANKAN BERULANG)
+-- ============================================================================
 DO $$
+DECLARE
+  t TEXT;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_publication_tables
-    WHERE pubname = 'supabase_realtime' AND tablename = 'esp32_nodes'
-  ) THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.esp32_nodes;
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_publication_tables
-    WHERE pubname = 'supabase_realtime' AND tablename = 'ac_appliances'
-  ) THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.ac_appliances;
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_publication_tables
-    WHERE pubname = 'supabase_realtime' AND tablename = 'device_commands'
-  ) THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.device_commands;
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_publication_tables
-    WHERE pubname = 'supabase_realtime' AND tablename = 'ir_scanner_events'
-  ) THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.ir_scanner_events;
-  END IF;
+  FOREACH t IN ARRAY ARRAY[
+    'device_nodes',
+    'esp32_nodes',
+    'telemetry_logs',
+    'ir_learned_codes',
+    'ac_appliances',
+    'device_commands'
+  ]
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = t
+    ) THEN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE public.%I', t);
+    END IF;
+  END LOOP;
 END $$;`;
