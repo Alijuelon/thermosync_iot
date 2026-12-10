@@ -19,6 +19,8 @@ import {
   Cable,
   Eye,
   EyeOff,
+  Download,
+  Globe,
 } from 'lucide-react';
 import {
   isEsp32Online,
@@ -40,6 +42,7 @@ import {
   ESP8266_WIRING_GUIDE,
   SUPABASE_SQL_SCHEMA,
 } from '@/lib/firmware-template';
+import { getDefaultEspApiUrl } from '@/lib/api-client';
 
 interface DevicesManagementProps {
   esp32Nodes: ESP32Node[];
@@ -101,6 +104,7 @@ export function DevicesManagement({
   );
   const [firmwareTab, setFirmwareTab] = useState<'cpp' | 'wiring' | 'sql'>('cpp');
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
+  const [customApiEndpoint, setCustomApiEndpoint] = useState<string>('');
 
   // Unified Add / Edit Hub Modal state
   const [hubModalMode, setHubModalMode] = useState<'add' | 'edit' | null>(null);
@@ -340,6 +344,7 @@ export function DevicesManagement({
                     type="button"
                     onClick={() => {
                       setFirmwareTab('cpp');
+                      setCustomApiEndpoint(getDefaultEspApiUrl() || '');
                       setFirmwareModalNode(node);
                     }}
                     className="h-8 inline-flex items-center gap-1 rounded-xl border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 text-xs font-semibold text-sky-700 dark:text-sky-300"
@@ -880,62 +885,120 @@ export function DevicesManagement({
               </div>
             </div>
 
+            {firmwareTab === 'cpp' && (
+              <div className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 p-3 space-y-1.5">
+                <label
+                  htmlFor="firmware-api-url-input"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-zinc-300"
+                >
+                  <Globe className="w-3.5 h-3.5 text-sky-500" />
+                  <span>URL Endpoint Flask API / Next.js (NEXTJS_API_URL)</span>
+                </label>
+                <input
+                  id="firmware-api-url-input"
+                  type="url"
+                  value={customApiEndpoint}
+                  onChange={(e) => setCustomApiEndpoint(e.target.value)}
+                  placeholder="https://api-flask-anda.onrender.com/api/esp"
+                  className="w-full min-h-[38px] rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 text-xs font-mono text-slate-900 dark:text-zinc-100"
+                />
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Isi dengan URL server Python Flask Anda diakhiri <code className="font-mono">/api/esp</code> (contoh: <code className="font-mono">http://192.168.1.10:5000/api/esp</code> atau domain hosting Flask).
+                </p>
+              </div>
+            )}
+
             <div className="relative flex-1 overflow-y-auto rounded-2xl bg-zinc-950 border border-zinc-800 p-3.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const runtimeEndpoint =
-                    typeof window !== 'undefined' &&
-                    !window.location.hostname.startsWith('ais-')
-                      ? `${window.location.origin}/api/esp`
-                      : undefined;
-                  const text =
-                    firmwareTab === 'cpp'
-                      ? generateEsp32FirmwareCode({
-                          nodeId: firmwareModalNode.id,
-                          esp32Name: firmwareModalNode.name,
-                          deviceToken: firmwareModalNode.deviceToken,
-                          apiEndpoint: runtimeEndpoint,
-                        })
-                      : firmwareTab === 'wiring'
+              {(() => {
+                const resolvedEndpoint = customApiEndpoint.trim()
+                  ? customApiEndpoint.trim().endsWith('/api/esp')
+                    ? customApiEndpoint.trim()
+                    : `${customApiEndpoint.trim().replace(/\/+$/, '')}/api/esp`
+                  : getDefaultEspApiUrl();
+
+                const currentText =
+                  firmwareTab === 'cpp'
+                    ? generateEsp32FirmwareCode({
+                        nodeId: firmwareModalNode.id,
+                        esp32Name: firmwareModalNode.name,
+                        deviceToken: firmwareModalNode.deviceToken,
+                        apiEndpoint: resolvedEndpoint,
+                      })
+                    : firmwareTab === 'wiring'
                       ? ESP8266_WIRING_GUIDE
                       : SUPABASE_SQL_SCHEMA;
+
+                const handleCopy = () => {
                   if (typeof navigator !== 'undefined' && navigator.clipboard) {
-                    navigator.clipboard.writeText(text);
+                    navigator.clipboard.writeText(currentText).catch(() => {
+                      const ta = document.createElement('textarea');
+                      ta.value = currentText;
+                      ta.style.position = 'fixed';
+                      ta.style.opacity = '0';
+                      document.body.appendChild(ta);
+                      ta.select();
+                      document.execCommand('copy');
+                      document.body.removeChild(ta);
+                    });
                   }
                   setCopiedCode(true);
                   setTimeout(() => setCopiedCode(false), 2000);
-                }}
-                className="sticky top-2 float-right inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 px-3 py-1.5 text-xs font-medium"
-              >
-                {copiedCode ? (
+                };
+
+                const handleDownload = () => {
+                  const blob = new Blob([currentText], {
+                    type: 'text/plain;charset=utf-8',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download =
+                    firmwareTab === 'cpp'
+                      ? 'Control_AC_ESP.ino'
+                      : firmwareTab === 'wiring'
+                        ? 'Wiring_ESP8266.txt'
+                        : 'Supabase_Schema.sql';
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  URL.revokeObjectURL(url);
+                };
+
+                return (
                   <>
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Tersalin</span>
+                    <div className="sticky top-2 float-right flex items-center gap-1.5 z-10">
+                      <button
+                        type="button"
+                        onClick={handleDownload}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white px-3 py-1.5 text-xs font-medium"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Unduh</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCopy}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 px-3 py-1.5 text-xs font-medium"
+                      >
+                        {copiedCode ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Tersalin</span>
+                          </>
+                        ) : (
+                          <>
+                            <Code className="w-3.5 h-3.5" />
+                            <span>Salin</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <pre className="text-[11px] font-mono text-emerald-400 whitespace-pre-wrap leading-relaxed">
+                      {currentText}
+                    </pre>
                   </>
-                ) : (
-                  <>
-                    <Code className="w-3.5 h-3.5" />
-                    <span>Salin</span>
-                  </>
-                )}
-              </button>
-              <pre className="text-[11px] font-mono text-emerald-400 whitespace-pre-wrap leading-relaxed">
-                {firmwareTab === 'cpp'
-                  ? generateEsp32FirmwareCode({
-                      nodeId: firmwareModalNode.id,
-                      esp32Name: firmwareModalNode.name,
-                      deviceToken: firmwareModalNode.deviceToken,
-                      apiEndpoint:
-                        typeof window !== 'undefined' &&
-                        !window.location.hostname.startsWith('ais-')
-                          ? `${window.location.origin}/api/esp`
-                          : undefined,
-                    })
-                  : firmwareTab === 'wiring'
-                  ? ESP8266_WIRING_GUIDE
-                  : SUPABASE_SQL_SCHEMA}
-              </pre>
+                );
+              })()}
             </div>
 
             <div className="flex justify-end">

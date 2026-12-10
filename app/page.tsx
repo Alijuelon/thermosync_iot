@@ -67,6 +67,7 @@ import { DevicesManagement } from '@/components/devices-management';
 import { HistoryActivityView } from '@/components/history-activity-view';
 import { AuthModal, type UserSession } from '@/components/auth-modal';
 import { getSupabaseClient } from '@/lib/supabase';
+import { getIotApiUrl } from '@/lib/api-client';
 
 type NavSection = 'dashboard' | 'controller' | 'scanner' | 'devices' | 'history';
 
@@ -82,7 +83,7 @@ async function waitForEspCommandExecution(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -111,7 +112,7 @@ async function waitForEspCommandExecution(
 
   // Mark timeout in Supabase so stale pending command does not linger
   try {
-    await fetch('/api/iot', {
+    await fetch(getIotApiUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -216,7 +217,7 @@ export default function ThermoSyncApp() {
 
     const loadFromBackend = async () => {
       try {
-        const res = await fetch('/api/iot', { cache: 'no-store' });
+        const res = await fetch(getIotApiUrl(), { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
         if (isCancelled || data?.source !== 'supabase') return;
@@ -337,7 +338,7 @@ export default function ThermoSyncApp() {
   }, []);
 
   const persistIotMutation = (payload: Record<string, unknown>) => {
-    void fetch('/api/iot', {
+    void fetch(getIotApiUrl(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -457,7 +458,7 @@ export default function ThermoSyncApp() {
     }
 
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -613,7 +614,7 @@ export default function ThermoSyncApp() {
   const handleResetEnergyNode = async (node: ESP32Node) => {
     setResettingEnergyNodeId(node.id);
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -673,7 +674,7 @@ export default function ThermoSyncApp() {
       return { ok: false, error: msg };
     }
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -725,7 +726,7 @@ export default function ThermoSyncApp() {
   ): Promise<{ ok: boolean; error?: string }> => {
     const node = esp32Nodes.find((n) => n.id === esp32Id);
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -760,7 +761,7 @@ export default function ThermoSyncApp() {
   const handleTriggerReplayIr = async (esp32Id: string, rawData?: string) => {
     const node = esp32Nodes.find((n) => n.id === esp32Id);
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -806,7 +807,7 @@ export default function ThermoSyncApp() {
   const handleTriggerTestIrHardware = async (esp32Id: string) => {
     const node = esp32Nodes.find((n) => n.id === esp32Id);
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -862,7 +863,7 @@ export default function ThermoSyncApp() {
       return { ok: false, error: msg };
     }
     try {
-      const res = await fetch('/api/iot', {
+      const res = await fetch(getIotApiUrl(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -942,7 +943,7 @@ export default function ThermoSyncApp() {
         [targetApp.id]: `Menerapkan ${params.protocol}...`,
       }));
       try {
-        const res = await fetch('/api/iot', {
+        const res = await fetch(getIotApiUrl(), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

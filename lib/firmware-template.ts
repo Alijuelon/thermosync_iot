@@ -382,9 +382,10 @@ int nextjsRequest(const String& method, const String& queryOrEmpty, const String
   int httpCode = -1;
   for (int attempt = 1; attempt <= 2; attempt++) {
     HTTPClient http;
-    http.setTimeout(6000);
+    http.setTimeout(12000);
     http.setReuse(false);
     http.useHTTP10(true);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     if (isHttps) {
       std::unique_ptr<BearSSL::WiFiClientSecure> secureClient(new BearSSL::WiFiClientSecure);
