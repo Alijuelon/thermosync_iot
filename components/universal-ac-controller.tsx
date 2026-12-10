@@ -26,7 +26,9 @@ import {
   ArrowRight,
   Trash2,
   X,
-  SlidersHorizontal,
+  Send,
+  RotateCcw,
+  ChevronRight,
 } from 'lucide-react';
 import {
   isEsp32Online,
@@ -35,11 +37,11 @@ import {
   getIrChannelInfo,
   matchCapturedProtocolToProfile,
   detectSamePinBrandCollision,
-  DYNAMIC_IR_PROTOCOL_OPTIONS,
-  getDynamicProtocolOption,
   MIN_AC_TEMP,
   MAX_AC_TEMP,
   formatFriendlyDeviceName,
+  hasAcDraftChanged,
+  formatAcDraftSummary,
   type ACAppliance,
   type ESP32Node,
   type ACState,
@@ -163,15 +165,47 @@ export function UniversalACController({
     ? formatLastSeenLabel(primaryHub.lastSeen, nowMs)
     : '-';
 
-  // Per-card expandable protocol editor & draft
-  const [openProtoCardId, setOpenProtoCardId] = useState<string | null>(null);
-  const [protocolDraftByApp, setProtocolDraftByApp] = useState<
-    Record<string, string>
-  >({});
-  const [applyingProtoCardId, setApplyingProtoCardId] = useState<string | null>(
+  const [isRefreshingHeader, setIsRefreshingHeader] = useState<boolean>(false);
+
+  // Per-remote Pop-up controller state (draft adjustments before explicit Kirim)
+  const [popupApplianceId, setPopupApplianceId] = useState<string | null>(null);
+  const [draftState, setDraftState] = useState<ACState | null>(null);
+  const [sendingPopupAppId, setSendingPopupAppId] = useState<string | null>(
     null
   );
-  const [isRefreshingHeader, setIsRefreshingHeader] = useState<boolean>(false);
+
+  const popupAppliance = popupApplianceId
+    ? appliances.find((a) => a.id === popupApplianceId) || null
+    : null;
+
+  const openRemotePopup = (ac: ACAppliance) => {
+    onSelectAppliance(ac.id);
+    setPopupApplianceId(ac.id);
+    setDraftState({
+      power: ac.state.power,
+      temp: clampTemperature(ac.state.temp),
+      mode: ac.state.mode,
+      fan: ac.state.fan,
+      swing: ac.state.swing,
+    });
+  };
+
+  const closeRemotePopup = () => {
+    setPopupApplianceId(null);
+    setDraftState(null);
+  };
+
+  useEffect(() => {
+    if (!popupApplianceId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPopupApplianceId(null);
+        setDraftState(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [popupApplianceId]);
 
   // Integrated Scan -> Detect -> Test -> Name & Save states inside Tambah Remote modal
   const nodeLearnedCodes = learnedIrCodes.filter(
@@ -683,49 +717,38 @@ export function UniversalACController({
               ? formatLastSeenLabel(parentHub.lastSeen, nowMs)
               : '-';
             const { power, temp, mode, fan, swing } = ac.state;
-            const displayTemp = Math.max(
-              MIN_AC_TEMP,
-              Math.min(MAX_AC_TEMP, temp)
-            );
+            const displayTemp = clampTemperature(temp);
             const isCardBusy = Boolean(pendingApplianceActions[ac.id]);
             const isSelectedCard = selectedApplianceId === ac.id;
             const isWaitingGlobal =
               isSelectedCard && syncState.status === 'sending';
-            const controlsDisabled =
+            const quickPowerDisabled =
               !isOnline || isCardBusy || isWaitingGlobal;
-            const isProtoOpen = openProtoCardId === ac.id;
-            const isApplyingThisProto = applyingProtoCardId === ac.id;
 
-            const modeAccent = {
-              cool: {
-                label: 'Cool',
-                text: 'text-sky-600 dark:text-sky-400',
-              },
-              dry: {
-                label: 'Dry',
-                text: 'text-amber-600 dark:text-amber-400',
-              },
-              fan: {
-                label: 'Fan',
-                text: 'text-teal-600 dark:text-teal-400',
-              },
-              auto: {
-                label: 'Auto',
-                text: 'text-indigo-600 dark:text-indigo-400',
-              },
-            }[mode];
+            const modeLabel =
+              mode === 'cool'
+                ? 'Cool'
+                : mode === 'dry'
+                ? 'Dry'
+                : mode === 'fan'
+                ? 'Fan'
+                : 'Auto';
+
+            const fanLabel =
+              fan === 'med'
+                ? 'Med'
+                : fan.charAt(0).toUpperCase() + fan.slice(1);
 
             return (
               <article
                 key={ac.id}
-                onClick={() => onSelectAppliance(ac.id)}
                 className={`rounded-3xl border bg-white dark:bg-zinc-900/90 p-5 flex flex-col justify-between gap-4 shadow-xs transition-colors ${
-                  isSelectedCard
+                  popupApplianceId === ac.id || isSelectedCard
                     ? 'border-sky-500/60 dark:border-sky-500/50'
-                    : 'border-slate-200/80 dark:border-zinc-800/80'
+                    : 'border-slate-200/80 dark:border-zinc-800/80 hover:border-sky-400/60 dark:hover:border-sky-500/40'
                 }`}
               >
-                {/* Card Header: Name, Unboxed Metadata, Power Toggle */}
+                {/* Card Header: Name, Metadata, Quick Power */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <h2 className="text-base font-bold text-slate-900 dark:text-zinc-50 truncate">
@@ -733,9 +756,13 @@ export function UniversalACController({
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
                       <span>{ac.brand}</span>
-                      <span aria-hidden="true" className="mx-1">·</span>
+                      <span aria-hidden="true" className="mx-1">
+                        ·
+                      </span>
                       <span className="font-mono">{ac.protocol}</span>
-                      <span aria-hidden="true" className="mx-1">·</span>
+                      <span aria-hidden="true" className="mx-1">
+                        ·
+                      </span>
                       <span
                         className={
                           isOnline
@@ -750,19 +777,18 @@ export function UniversalACController({
 
                   <button
                     type="button"
-                    disabled={controlsDisabled}
-                    onClick={(e) => {
-                      e.stopPropagation();
+                    disabled={quickPowerDisabled}
+                    onClick={() =>
                       void onDispatchStateChange(
                         ac.id,
                         { power: !power },
                         'Web'
-                      );
-                    }}
+                      )
+                    }
                     aria-label={
                       power ? `Matikan ${ac.name}` : `Nyalakan ${ac.name}`
                     }
-                    className={`h-10 min-w-[84px] inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                    className={`h-9 min-w-[78px] inline-flex items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
                       isCardBusy
                         ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
                         : power
@@ -784,320 +810,40 @@ export function UniversalACController({
                   </button>
                 </div>
 
-                {/* Temperature Display & +/- Controls */}
-                <div
-                  className={`py-3 border-y border-slate-100 dark:border-zinc-800/80 space-y-3 ${
-                    controlsDisabled ? 'opacity-55' : ''
-                  }`}
+                {/* Clickable Summary Body -> Opens Pop-up Remote */}
+                <button
+                  type="button"
+                  onClick={() => openRemotePopup(ac)}
+                  aria-label={`Buka remote ${ac.name}`}
+                  className="w-full text-left rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/75 dark:bg-zinc-950/70 hover:border-sky-500/50 hover:bg-sky-500/5 p-3.5 flex items-center justify-between gap-3 transition-colors group"
                 >
-                  <div className="flex items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      aria-label={`Turunkan suhu ${ac.name}`}
-                      disabled={
-                        controlsDisabled || !power || displayTemp <= MIN_AC_TEMP
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const nextTemp = clampTemperature(displayTemp - 1);
-                        if (nextTemp !== displayTemp) {
-                          void onDispatchStateChange(
-                            ac.id,
-                            { temp: nextTemp },
-                            'Web'
-                          );
-                        }
-                      }}
-                      className="w-11 h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40 transition-colors shrink-0"
-                    >
-                      <Minus className="w-4 h-4" />
-                    </button>
-
-                    <div className="text-center min-w-0">
-                      <span
-                        className={`block text-xs font-semibold ${
-                          power
-                            ? modeAccent.text
-                            : 'text-slate-400 dark:text-zinc-500'
-                        }`}
-                      >
-                        {power ? `Mode ${modeAccent.label}` : 'Standby'}
-                      </span>
-                      <span
-                        className={`text-4xl font-bold tracking-tight font-mono tabular-nums ${
-                          power
-                            ? 'text-slate-900 dark:text-zinc-50'
-                            : 'text-slate-400 dark:text-zinc-600'
-                        }`}
-                      >
-                        {power ? `${displayTemp}°C` : 'OFF'}
-                      </span>
-                    </div>
-
-                    <button
-                      type="button"
-                      aria-label={`Naikkan suhu ${ac.name}`}
-                      disabled={
-                        controlsDisabled || !power || displayTemp >= MAX_AC_TEMP
-                      }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const nextTemp = clampTemperature(displayTemp + 1);
-                        if (nextTemp !== displayTemp) {
-                          void onDispatchStateChange(
-                            ac.id,
-                            { temp: nextTemp },
-                            'Web'
-                          );
-                        }
-                      }}
-                      className="w-11 h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40 transition-colors shrink-0"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                      {MIN_AC_TEMP}°
-                    </span>
-                    <input
-                      type="range"
-                      aria-label={`Geser suhu ${ac.name}`}
-                      min={MIN_AC_TEMP}
-                      max={MAX_AC_TEMP}
-                      step={1}
-                      disabled={controlsDisabled || !power}
-                      value={displayTemp}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) =>
-                        void onDispatchStateChange(
-                          ac.id,
-                          { temp: Number(e.target.value) },
-                          'Web'
-                        )
-                      }
-                      className="w-full h-1.5 accent-sky-500 cursor-pointer disabled:cursor-not-allowed"
-                    />
-                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                      {MAX_AC_TEMP}°
-                    </span>
-                  </div>
-                </div>
-
-                {/* Mode + Fan + Swing Controls */}
-                <div
-                  className={`space-y-3 ${
-                    controlsDisabled ? 'opacity-55 pointer-events-none' : ''
-                  }`}
-                >
-                  {/* Mode AC */}
-                  <div className="space-y-1.5">
-                    <span className="block text-xs font-semibold text-slate-600 dark:text-zinc-400">
-                      Mode
-                    </span>
-                    <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800">
-                      {(
-                        [
-                          { id: 'cool', label: 'Cool', icon: Snowflake },
-                          { id: 'dry', label: 'Dry', icon: Droplets },
-                          { id: 'fan', label: 'Fan', icon: Fan },
-                          { id: 'auto', label: 'Auto', icon: Sparkles },
-                        ] as {
-                          id: ACMode;
-                          label: string;
-                          icon: React.ComponentType<{ className?: string }>;
-                        }[]
-                      ).map((item) => {
-                        const Icon = item.icon;
-                        const active = mode === item.id;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            disabled={controlsDisabled}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void onDispatchStateChange(
-                                ac.id,
-                                { mode: item.id, power: true },
-                                'Web'
-                              );
-                            }}
-                            className={`h-9 flex items-center justify-center gap-1 rounded-lg px-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                              active
-                                ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-50 shadow-2xs border border-slate-200/80 dark:border-zinc-700'
-                                : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'
-                            }`}
-                          >
-                            <Icon className="w-3.5 h-3.5" />
-                            <span>{item.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Fan Speed */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-slate-600 dark:text-zinc-400 flex items-center gap-1.5">
-                        <Wind className="w-3.5 h-3.5 text-sky-500" />
-                        <span>Kipas</span>
-                      </span>
-                      <span className="font-mono text-[11px] uppercase text-slate-500 dark:text-zinc-400">
-                        {fan === 'med' ? 'MEDIUM' : fan}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {(
-                        [
-                          { id: 'auto', label: 'Auto' },
-                          { id: 'low', label: 'Low' },
-                          { id: 'med', label: 'Med' },
-                          { id: 'high', label: 'High' },
-                        ] as { id: FanSpeed; label: string }[]
-                      ).map((item) => {
-                        const active = fan === item.id;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            disabled={controlsDisabled}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void onDispatchStateChange(
-                                ac.id,
-                                { fan: item.id, power: true },
-                                'Web'
-                              );
-                            }}
-                            className={`h-9 rounded-xl px-2 text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
-                              active
-                                ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-400'
-                                : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400'
-                            }`}
-                          >
-                            {item.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Swing + Optional Protocol Toggle */}
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={controlsDisabled}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onDispatchStateChange(
-                          ac.id,
-                          { swing: !swing, power: true },
-                          'Web'
-                        );
-                      }}
-                      className={`h-9 flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold border transition-colors whitespace-nowrap ${
-                        swing
-                          ? 'border-sky-500 bg-sky-500 text-white'
-                          : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-300'
+                  <div className="min-w-0 space-y-0.5">
+                    <p
+                      className={`text-2xl font-bold tracking-tight font-mono tabular-nums ${
+                        power
+                          ? 'text-slate-900 dark:text-zinc-50'
+                          : 'text-slate-400 dark:text-zinc-500'
                       }`}
                     >
-                      <ArrowUpDown className="w-3.5 h-3.5" />
-                      <span>Swing: {swing ? 'ON' : 'OFF'}</span>
-                    </button>
-
-                    {onApplyDynamicProtocol && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpenProtoCardId((prev) =>
-                            prev === ac.id ? null : ac.id
-                          );
-                        }}
-                        aria-expanded={isProtoOpen}
-                        className="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-sky-500/40 px-3 text-xs font-semibold text-slate-600 dark:text-zinc-300 whitespace-nowrap shrink-0"
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5 text-sky-500" />
-                        <span>Protokol</span>
-                      </button>
-                    )}
+                      {power ? `${displayTemp}°C` : 'OFF'}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
+                      {power
+                        ? `Mode ${modeLabel} · Kipas ${fanLabel}${
+                            swing ? ' · Swing ON' : ''
+                          }`
+                        : `Standby · Terakhir ${displayTemp}°C (${modeLabel})`}
+                    </p>
                   </div>
-                </div>
 
-                {/* Expandable Protocol Switcher */}
-                {isProtoOpen && onApplyDynamicProtocol && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="pt-3 border-t border-slate-100 dark:border-zinc-800 space-y-2"
-                  >
-                    <label
-                      htmlFor={`proto-select-${ac.id}`}
-                      className="block text-[11px] font-semibold text-slate-600 dark:text-zinc-300"
-                    >
-                      Ubah Merek &amp; Sinyal IR
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <select
-                        id={`proto-select-${ac.id}`}
-                        value={
-                          protocolDraftByApp[ac.id] || ac.protocol.toUpperCase()
-                        }
-                        onChange={(e) =>
-                          setProtocolDraftByApp((prev) => ({
-                            ...prev,
-                            [ac.id]: e.target.value,
-                          }))
-                        }
-                        className="flex-1 min-w-0 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-2.5 text-xs font-semibold text-slate-800 dark:text-zinc-100"
-                      >
-                        {DYNAMIC_IR_PROTOCOL_OPTIONS.map((opt) => (
-                          <option key={opt.protocol} value={opt.protocol}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        disabled={!isOnline || isApplyingThisProto}
-                        onClick={async () => {
-                          const chosenProto = (
-                            protocolDraftByApp[ac.id] || ac.protocol
-                          ).toUpperCase();
-                          const opt = getDynamicProtocolOption(chosenProto);
-                          setApplyingProtoCardId(ac.id);
-                          try {
-                            await onApplyDynamicProtocol({
-                              esp32Id: ac.esp32Id,
-                              applianceId: ac.id,
-                              protocol: opt.protocol,
-                              brand: opt.brand,
-                              bits: opt.bits,
-                              state: {
-                                power,
-                                temp: displayTemp,
-                                mode,
-                                fan,
-                                swing,
-                              },
-                            });
-                            setOpenProtoCardId(null);
-                          } finally {
-                            setApplyingProtoCardId(null);
-                          }
-                        }}
-                        className="h-9 rounded-xl bg-sky-500 hover:bg-sky-400 text-white px-3 text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors"
-                      >
-                        {isApplyingThisProto ? 'ESP...' : 'Terapkan'}
-                      </button>
-                    </div>
-                  </div>
-                )}
+                  <span className="inline-flex items-center gap-1 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 group-hover:border-sky-500/50 px-3 py-2 text-xs font-bold text-sky-600 dark:text-sky-400 shrink-0 transition-colors">
+                    <span>Buka Remote</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </span>
+                </button>
 
                 {/* Card Footer: Sync & Offline Status */}
-                <div className="pt-2.5 border-t border-slate-100 dark:border-zinc-800/80 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
+                <div className="pt-2 border-t border-slate-100 dark:border-zinc-800/80 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
                   {isCardBusy ? (
                     <span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-semibold truncate">
                       <Loader2 className="w-3 h-3 animate-spin shrink-0" />
@@ -1130,10 +876,7 @@ export function UniversalACController({
                   {!isOnline && (
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onRefreshSync();
-                      }}
+                      onClick={() => void onRefreshSync()}
                       className="text-sky-600 dark:text-sky-400 font-semibold hover:underline shrink-0"
                     >
                       Cek Ulang
@@ -1145,6 +888,445 @@ export function UniversalACController({
           })}
         </section>
       )}
+
+      {/* 3B. PER-REMOTE POP-UP MODAL (SLIDE / ADJUST DRAFT -> KIRIM KE AC) */}
+      <AnimatePresence>
+        {popupAppliance &&
+          draftState &&
+          (() => {
+            const parentHub = esp32Nodes.find(
+              (e) => e.id === popupAppliance.esp32Id
+            );
+            const isOnline = parentHub
+              ? isEsp32Online(parentHub.lastSeen, nowMs)
+              : false;
+            const lastSeenLabel = parentHub
+              ? formatLastSeenLabel(parentHub.lastSeen, nowMs)
+              : '-';
+            const isCardBusy = Boolean(
+              pendingApplianceActions[popupAppliance.id]
+            );
+            const isSendingNow =
+              sendingPopupAppId === popupAppliance.id || isCardBusy;
+            const draftTemp = clampTemperature(draftState.temp);
+            const isDraftDirty = hasAcDraftChanged(
+              popupAppliance.state,
+              draftState
+            );
+
+            const modeAccent = {
+              cool: {
+                label: 'Cool',
+                text: 'text-sky-600 dark:text-sky-400',
+              },
+              dry: {
+                label: 'Dry',
+                text: 'text-amber-600 dark:text-amber-400',
+              },
+              fan: {
+                label: 'Fan',
+                text: 'text-teal-600 dark:text-teal-400',
+              },
+              auto: {
+                label: 'Auto',
+                text: 'text-indigo-600 dark:text-indigo-400',
+              },
+            }[draftState.mode];
+
+            const handleSendDraftToAc = async () => {
+              if (!isOnline || isSendingNow) return;
+              const targetId = popupAppliance.id;
+              setSendingPopupAppId(targetId);
+              try {
+                await onDispatchStateChange(
+                  targetId,
+                  {
+                    power: draftState.power,
+                    temp: draftTemp,
+                    mode: draftState.mode,
+                    fan: draftState.fan,
+                    swing: draftState.swing,
+                  },
+                  'Web'
+                );
+              } finally {
+                setSendingPopupAppId((prev) =>
+                  prev === targetId ? null : prev
+                );
+              }
+            };
+
+            return (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="modal-remote-control-title"
+                onClick={closeRemotePopup}
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 overflow-y-auto"
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.97, y: 8 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.97, y: 8 }}
+                  transition={{ duration: 0.16 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-md rounded-3xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 sm:p-6 shadow-2xl space-y-4 my-auto"
+                >
+                  {/* Pop-up Header */}
+                  <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100 dark:border-zinc-800">
+                    <div className="min-w-0">
+                      <h2
+                        id="modal-remote-control-title"
+                        className="text-lg font-bold text-slate-900 dark:text-zinc-50 truncate"
+                      >
+                        {popupAppliance.name}
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span>{popupAppliance.brand}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">
+                          {popupAppliance.protocol}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            isOnline
+                              ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                              : 'text-rose-600 dark:text-rose-400 font-semibold'
+                          }
+                        >
+                          {isOnline ? 'Online' : `Offline (${lastSeenLabel})`}
+                        </span>
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraftState((prev) =>
+                            prev ? { ...prev, power: !prev.power } : prev
+                          )
+                        }
+                        aria-label={
+                          draftState.power
+                            ? `Siapkan matikan ${popupAppliance.name}`
+                            : `Siapkan nyalakan ${popupAppliance.name}`
+                        }
+                        className={`h-9 min-w-[76px] inline-flex items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold transition-colors whitespace-nowrap ${
+                          draftState.power
+                            ? 'bg-emerald-500 hover:bg-emerald-400 text-zinc-950 shadow-xs'
+                            : 'bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200'
+                        }`}
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                        <span>{draftState.power ? 'ON' : 'OFF'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={closeRemotePopup}
+                        aria-label={`Tutup remote ${popupAppliance.name}`}
+                        className="w-9 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-zinc-200"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Temperature Display & Direct Smooth Slider (No auto-execute) */}
+                  <div className="py-3 border-b border-slate-100 dark:border-zinc-800/80 space-y-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        aria-label={`Turunkan suhu ${popupAppliance.name}`}
+                        disabled={draftTemp <= MIN_AC_TEMP}
+                        onClick={() =>
+                          setDraftState((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  power: true,
+                                  temp: clampTemperature(prev.temp - 1),
+                                }
+                              : prev
+                          )
+                        }
+                        className="w-11 h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40 transition-colors shrink-0"
+                      >
+                        <Minus className="w-4 h-4" />
+                      </button>
+
+                      <div className="text-center min-w-0">
+                        <span
+                          className={`block text-xs font-semibold ${
+                            draftState.power
+                              ? modeAccent.text
+                              : 'text-slate-400 dark:text-zinc-500'
+                          }`}
+                        >
+                          {draftState.power
+                            ? `Mode ${modeAccent.label}`
+                            : `Standby (Mode ${modeAccent.label})`}
+                        </span>
+                        <span
+                          data-testid="popup-draft-temp"
+                          className={`text-4xl font-bold tracking-tight font-mono tabular-nums ${
+                            draftState.power
+                              ? 'text-slate-900 dark:text-zinc-50'
+                              : 'text-slate-400 dark:text-zinc-500'
+                          }`}
+                        >
+                          {draftTemp}°C
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-label={`Naikkan suhu ${popupAppliance.name}`}
+                        disabled={draftTemp >= MAX_AC_TEMP}
+                        onClick={() =>
+                          setDraftState((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  power: true,
+                                  temp: clampTemperature(prev.temp + 1),
+                                }
+                              : prev
+                          )
+                        }
+                        className="w-11 h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40 transition-colors shrink-0"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                        {MIN_AC_TEMP}°
+                      </span>
+                      <input
+                        type="range"
+                        aria-label={`Geser suhu ${popupAppliance.name}`}
+                        min={MIN_AC_TEMP}
+                        max={MAX_AC_TEMP}
+                        step={1}
+                        value={draftTemp}
+                        onChange={(e) => {
+                          const nextVal = clampTemperature(
+                            Number(e.target.value)
+                          );
+                          setDraftState((prev) =>
+                            prev
+                              ? { ...prev, power: true, temp: nextVal }
+                              : prev
+                          );
+                        }}
+                        className="w-full h-2 accent-sky-500 cursor-pointer"
+                      />
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                        {MAX_AC_TEMP}°
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Mode + Fan + Swing Staging */}
+                  <div className="space-y-3">
+                    {/* Mode AC */}
+                    <div className="space-y-1.5">
+                      <span className="block text-xs font-semibold text-slate-600 dark:text-zinc-400">
+                        Mode
+                      </span>
+                      <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-950 border border-slate-200/70 dark:border-zinc-800">
+                        {(
+                          [
+                            { id: 'cool', label: 'Cool', icon: Snowflake },
+                            { id: 'dry', label: 'Dry', icon: Droplets },
+                            { id: 'fan', label: 'Fan', icon: Fan },
+                            { id: 'auto', label: 'Auto', icon: Sparkles },
+                          ] as {
+                            id: ACMode;
+                            label: string;
+                            icon: React.ComponentType<{ className?: string }>;
+                          }[]
+                        ).map((item) => {
+                          const Icon = item.icon;
+                          const active = draftState.mode === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() =>
+                                setDraftState((prev) =>
+                                  prev
+                                    ? { ...prev, power: true, mode: item.id }
+                                    : prev
+                                )
+                              }
+                              className={`h-9 flex items-center justify-center gap-1 rounded-lg px-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                                active
+                                  ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-50 shadow-2xs border border-slate-200/80 dark:border-zinc-700'
+                                  : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'
+                              }`}
+                            >
+                              <Icon className="w-3.5 h-3.5" />
+                              <span>{item.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Fan Speed */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-600 dark:text-zinc-400 flex items-center gap-1.5">
+                          <Wind className="w-3.5 h-3.5 text-sky-500" />
+                          <span>Kipas</span>
+                        </span>
+                        <span className="font-mono text-[11px] uppercase text-slate-500 dark:text-zinc-400">
+                          {draftState.fan === 'med' ? 'MEDIUM' : draftState.fan}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {(
+                          [
+                            { id: 'auto', label: 'Auto' },
+                            { id: 'low', label: 'Low' },
+                            { id: 'med', label: 'Med' },
+                            { id: 'high', label: 'High' },
+                          ] as { id: FanSpeed; label: string }[]
+                        ).map((item) => {
+                          const active = draftState.fan === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() =>
+                                setDraftState((prev) =>
+                                  prev
+                                    ? { ...prev, power: true, fan: item.id }
+                                    : prev
+                                )
+                              }
+                              className={`h-9 rounded-xl px-2 text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                                active
+                                  ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-400'
+                                  : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400'
+                              }`}
+                            >
+                              {item.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Swing */}
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraftState((prev) =>
+                            prev
+                              ? { ...prev, power: true, swing: !prev.swing }
+                              : prev
+                          )
+                        }
+                        className={`h-9 w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold border transition-colors whitespace-nowrap ${
+                          draftState.swing
+                            ? 'border-sky-500 bg-sky-500 text-white'
+                            : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-300'
+                        }`}
+                      >
+                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span>Swing: {draftState.swing ? 'ON' : 'OFF'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Staged Preview & Explicit Send Footer */}
+                  <div className="pt-3 border-t border-slate-100 dark:border-zinc-800 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        data-testid="popup-draft-summary"
+                        className={`font-medium truncate ${
+                          isDraftDirty
+                            ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                            : 'text-slate-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        {isDraftDirty
+                          ? `Siap kirim: ${formatAcDraftSummary(draftState)}`
+                          : `Aktif: ${formatAcDraftSummary(draftState)}`}
+                      </span>
+                      {!isOnline && (
+                        <button
+                          type="button"
+                          onClick={() => void onRefreshSync()}
+                          className="text-sky-600 dark:text-sky-400 font-semibold hover:underline shrink-0"
+                        >
+                          Cek Ulang
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {isDraftDirty && (
+                        <button
+                          type="button"
+                          disabled={isSendingNow}
+                          onClick={() =>
+                            setDraftState({
+                              power: popupAppliance.state.power,
+                              temp: clampTemperature(popupAppliance.state.temp),
+                              mode: popupAppliance.state.mode,
+                              fan: popupAppliance.state.fan,
+                              swing: popupAppliance.state.swing,
+                            })
+                          }
+                          aria-label="Reset perubahan remote"
+                          className="h-11 inline-flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:bg-slate-100 dark:hover:bg-zinc-800 px-3.5 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 shrink-0"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Reset</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={!isOnline || isSendingNow}
+                        onClick={() => void handleSendDraftToAc()}
+                        className={`h-11 flex-1 inline-flex items-center justify-center gap-2 rounded-2xl px-4 text-xs sm:text-sm font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                          isDraftDirty
+                            ? 'bg-emerald-500 hover:bg-emerald-400 text-zinc-950 shadow-xs'
+                            : 'bg-sky-500 hover:bg-sky-400 text-white shadow-xs'
+                        }`}
+                      >
+                        {isSendingNow ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Mengirim ke AC...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="w-4 h-4" />
+                            <span>
+                              {isDraftDirty
+                                ? 'Kirim ke AC'
+                                : 'Kirim Ulang ke AC'}
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </motion.div>
+              </div>
+            );
+          })()}
+      </AnimatePresence>
 
       {/* 4. INTEGRATED TAMBAH REMOTE MODAL (SCAN -> TERDETEKSI -> TES RESPON -> NAMA & SIMPAN) */}
       <AnimatePresence>

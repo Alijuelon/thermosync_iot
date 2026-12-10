@@ -9,18 +9,15 @@ import {
   History,
   Sun,
   Moon,
-  Power,
   Thermometer,
   Droplets,
   Radio,
   Globe,
-  ArrowUpRight,
   User,
   AlertTriangle,
   CheckCircle2,
   Plus,
   Loader2,
-  PowerOff,
   Snowflake,
   Sparkles,
   Wind,
@@ -45,8 +42,6 @@ import {
   formatPzemPower,
   evaluateRssiStatus,
   IR_PROTOCOL_CATALOG,
-  DYNAMIC_IR_PROTOCOL_OPTIONS,
-  getDynamicProtocolOption,
   formatFriendlyDeviceName,
   type ESP32Node,
   type ACAppliance,
@@ -227,20 +222,7 @@ export default function ThermoSyncApp() {
   const [selectedApplianceId, setSelectedApplianceId] = useState<string>('');
   const [isAddRemoteOpen, setIsAddRemoteOpen] = useState<boolean>(false);
 
-  // Bulk "Nyalakan Semua" & "Matikan Semua" staggered queue feedback
-  const [confirmBulkOffHubId, setConfirmBulkOffHubId] = useState<string | null>(
-    null
-  );
-  const [bulkQueueStatus, setBulkQueueStatus] = useState<
-    Record<string, { step: number; total: number }>
-  >({});
   const [resettingEnergyNodeId, setResettingEnergyNodeId] = useState<string | null>(
-    null
-  );
-  const [dashboardProtoDrafts, setDashboardProtoDrafts] = useState<
-    Record<string, string>
-  >({});
-  const [applyingProtoAppId, setApplyingProtoAppId] = useState<string | null>(
     null
   );
   const [pendingApplianceActions, setPendingApplianceActions] = useState<
@@ -685,43 +667,6 @@ export default function ThermoSyncApp() {
     }
   };
 
-  // Sequential Bulk Power Control (ON or OFF) with Real ESP8266 Confirmation
-  const handleBulkPowerHub = async (esp32Id: string, targetPower: boolean) => {
-    const hub = esp32Nodes.find((n) => n.id === esp32Id);
-    if (!hub || !isEsp32Online(hub.lastSeen, nowMs)) return;
-
-    const targetAppliances = appliances.filter(
-      (a) => a.esp32Id === esp32Id && a.state.power !== targetPower
-    );
-    setConfirmBulkOffHubId(null);
-
-    if (targetAppliances.length === 0) {
-      showToast(
-        'warning',
-        `Semua AC di ${hub.name} sudah ${targetPower ? 'ON' : 'OFF'}.`
-      );
-      return;
-    }
-
-    const initialQueue: Record<string, { step: number; total: number }> = {};
-    targetAppliances.forEach((ac, idx) => {
-      initialQueue[ac.id] = {
-        step: idx + 1,
-        total: targetAppliances.length,
-      };
-    });
-    setBulkQueueStatus((prev) => ({ ...prev, ...initialQueue }));
-
-    for (const ac of targetAppliances) {
-      await handleDispatchStateChange(ac.id, { power: targetPower }, 'Web');
-      setBulkQueueStatus((prev) => {
-        const next = { ...prev };
-        delete next[ac.id];
-        return next;
-      });
-    }
-  };
-
   const handleRefreshLiveSync = async () => {
     if (!refreshBackendRef.current) return;
     setIsRefreshingSync(true);
@@ -973,7 +918,6 @@ export default function ThermoSyncApp() {
     }
 
     if (targetApp) {
-      setApplyingProtoAppId(targetApp.id);
       setPendingApplianceActions((prev) => ({
         ...prev,
         [targetApp.id]: `Menerapkan ${params.protocol}...`,
@@ -1037,7 +981,6 @@ export default function ThermoSyncApp() {
         showToast('error', 'Koneksi gagal saat menerapkan protokol AC.');
         return { ok: false, error: 'Koneksi gagal' };
       } finally {
-        setApplyingProtoAppId(null);
         setPendingApplianceActions((prev) => {
           const next = { ...prev };
           delete next[targetApp.id];
@@ -1649,7 +1592,6 @@ export default function ThermoSyncApp() {
                       userAppliances,
                       node.id
                     );
-                    const isConfirmingBulkOff = confirmBulkOffHubId === node.id;
                     const hasLiveDht = node.temperature > 0 || node.humidity > 0;
                     const hasLivePzem = hasPzemReading(node.pzem);
 
@@ -1763,59 +1705,16 @@ export default function ThermoSyncApp() {
                                 </div>
                               )}
 
-                              {isConfirmingBulkOff ? (
-                                <div className="min-h-[48px] sm:min-h-[56px] flex flex-wrap items-center justify-between sm:justify-start gap-2.5 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm">
-                                  <span className="font-semibold text-rose-700 dark:text-rose-300">
-                                    Matikan {activeHubAcs.length} AC?
-                                  </span>
-                                  <div className="flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleBulkPowerHub(node.id, false)
-                                      }
-                                      className="h-9 rounded-xl bg-rose-600 hover:bg-rose-500 text-white px-4 font-bold"
-                                    >
-                                      Ya
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmBulkOffHubId(null)}
-                                      className="h-9 rounded-xl border border-slate-300 dark:border-zinc-700 px-3.5 font-medium"
-                                    >
-                                      Batal
-                                    </button>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="grid grid-cols-2 sm:flex items-center gap-2.5 w-full lg:w-auto">
-                                  <button
-                                    type="button"
-                                    disabled={inactiveHubAcs.length === 0}
-                                    onClick={() =>
-                                      handleBulkPowerHub(node.id, true)
-                                    }
-                                    className="h-12 sm:h-14 inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:bg-emerald-500/10 hover:border-emerald-500/50 hover:text-emerald-600 dark:hover:text-emerald-400 px-4 sm:px-6 text-sm sm:text-base font-bold text-slate-800 dark:text-zinc-100 disabled:opacity-50 transition-colors whitespace-nowrap"
-                                    title="Nyalakan seluruh AC"
-                                  >
-                                    <Power className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-500 shrink-0" />
-                                    <span>Nyalakan Semua</span>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    disabled={activeHubAcs.length === 0}
-                                    onClick={() =>
-                                      setConfirmBulkOffHubId(node.id)
-                                    }
-                                    className="h-12 sm:h-14 inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:bg-rose-500/10 hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400 px-4 sm:px-6 text-sm sm:text-base font-bold text-slate-800 dark:text-zinc-100 disabled:opacity-50 transition-colors whitespace-nowrap"
-                                    title="Matikan seluruh AC"
-                                  >
-                                    <PowerOff className="w-4 h-4 sm:w-5 sm:h-5 text-rose-500 shrink-0" />
-                                    <span>Matikan Semua</span>
-                                  </button>
-                                </div>
-                              )}
+                              <div className="rounded-2xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-4 py-3 flex items-center justify-between gap-4 text-xs">
+                                <span className="text-slate-500 dark:text-zinc-400 font-medium">
+                                  Status Unit AC
+                                </span>
+                                <span className="font-mono tabular-nums font-bold text-slate-800 dark:text-zinc-100">
+                                  {roomAppliances.length === 0
+                                    ? 'Belum ada AC'
+                                    : `${activeHubAcs.length} ON · ${inactiveHubAcs.length} OFF`}
+                                </span>
+                              </div>
                             </div>
                           </div>
 
@@ -1843,193 +1742,90 @@ export default function ThermoSyncApp() {
                           />
                         )}
 
-                        {/* Sub-Grid Multi-AC */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                          {roomAppliances.map((ac) => {
-                            const chInfo = getIrChannelInfo(ac.irTxPin);
-                            const queueItem = bulkQueueStatus[ac.id];
-                            const pendingActionLabel =
-                              pendingApplianceActions[ac.id];
-                            const isAcBusy = Boolean(
-                              pendingActionLabel || queueItem
-                            );
-                            const ModeIcon =
-                              ac.state.mode === 'cool'
-                                ? Snowflake
-                                : ac.state.mode === 'dry'
-                                ? Droplets
-                                : ac.state.mode === 'fan'
-                                ? Wind
-                                : Sparkles;
+                        {/* Sub-Grid Multi-AC (Read-only Status Cards: ON / OFF) */}
+                        {roomAppliances.length > 0 && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                            {roomAppliances.map((ac) => {
+                              const chInfo = getIrChannelInfo(ac.irTxPin);
+                              const pendingActionLabel =
+                                pendingApplianceActions[ac.id];
+                              const ModeIcon =
+                                ac.state.mode === 'cool'
+                                  ? Snowflake
+                                  : ac.state.mode === 'dry'
+                                  ? Droplets
+                                  : ac.state.mode === 'fan'
+                                  ? Wind
+                                  : Sparkles;
 
-                            return (
-                              <div
-                                key={ac.id}
-                                className={`rounded-2xl border p-4 flex flex-col justify-between gap-3.5 transition-all ${
-                                  isAcBusy
-                                    ? 'border-amber-500/50 bg-amber-500/5'
-                                    : ac.state.power
-                                    ? 'border-slate-200/90 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-950/90'
-                                    : 'border-slate-200/60 dark:border-zinc-800/60 bg-slate-50/30 dark:bg-zinc-950/40'
-                                }`}
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                      <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate">
-                                        {ac.name}
-                                      </h3>
-                                      {showChannelBadge && (
-                                        <span className="rounded-md bg-sky-500/10 border border-sky-500/25 text-sky-600 dark:text-sky-400 px-1.5 py-0.5 text-[10px] font-mono font-bold shrink-0">
-                                          {chInfo.shortBadge}
-                                        </span>
-                                      )}
+                              return (
+                                <div
+                                  key={ac.id}
+                                  className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition-colors ${
+                                    pendingActionLabel
+                                      ? 'border-amber-500/50 bg-amber-500/5'
+                                      : ac.state.power
+                                      ? 'border-emerald-500/30 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]'
+                                      : 'border-slate-200/70 dark:border-zinc-800/70 bg-slate-50/50 dark:bg-zinc-950/60'
+                                  }`}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100 truncate">
+                                          {ac.name}
+                                        </h3>
+                                        {showChannelBadge && (
+                                          <span className="rounded-md bg-sky-500/10 border border-sky-500/25 text-sky-600 dark:text-sky-400 px-1.5 py-0.5 text-[10px] font-mono font-bold shrink-0">
+                                            {chInfo.shortBadge}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
+                                        {ac.brand} · {ac.protocol}
+                                      </p>
                                     </div>
-                                    <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                                      {ac.brand} · {ac.protocol}
-                                    </p>
+
+                                    {pendingActionLabel ? (
+                                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 text-[11px] font-mono font-bold text-amber-600 dark:text-amber-400 shrink-0">
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <span>{pendingActionLabel}</span>
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className={`inline-flex items-center justify-center rounded-lg px-2.5 py-1 text-xs font-mono font-bold shrink-0 ${
+                                          ac.state.power
+                                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                                            : 'bg-slate-200/80 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400'
+                                        }`}
+                                      >
+                                        {ac.state.power ? 'ON' : 'OFF'}
+                                      </span>
+                                    )}
                                   </div>
 
-                                  {/* Quick Toggle Power ON/OFF or Real-Time ESP8266 Execution Spinner */}
-                                  {pendingActionLabel ? (
-                                    <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 px-2.5 py-1.5 text-[11px] font-mono font-bold text-amber-600 dark:text-amber-400 shrink-0">
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      <span>{pendingActionLabel}</span>
-                                    </div>
-                                  ) : queueItem ? (
-                                    <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 text-[11px] font-mono font-bold text-amber-600 dark:text-amber-400 shrink-0">
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      <span>
-                                        #{queueItem.step}/{queueItem.total}
+                                  <div className="flex items-center justify-between pt-2.5 border-t border-slate-200/60 dark:border-zinc-800/70 font-mono tabular-nums text-xs">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-sm font-bold text-slate-900 dark:text-zinc-100">
+                                        {ac.state.temp}°C
+                                      </span>
+                                      <span className="text-slate-300 dark:text-zinc-700">
+                                        ·
+                                      </span>
+                                      <span className="inline-flex items-center gap-1 uppercase text-slate-500 dark:text-zinc-400">
+                                        <ModeIcon className="w-3 h-3 text-sky-500" />
+                                        <span>{ac.state.mode}</span>
                                       </span>
                                     </div>
-                                  ) : (
-                                    <motion.button
-                                      whileTap={{ scale: 0.94 }}
-                                      type="button"
-                                      disabled={!online || isAcBusy}
-                                      aria-label={`Toggle Power ${ac.name}`}
-                                      onClick={() =>
-                                        handleDispatchStateChange(
-                                          ac.id,
-                                          { power: !ac.state.power },
-                                          'Web'
-                                        )
-                                      }
-                                      className={`w-10 h-10 rounded-full flex items-center justify-center transition-all shrink-0 disabled:opacity-40 ${
-                                        ac.state.power
-                                          ? 'bg-emerald-500 text-zinc-950 shadow-sm shadow-emerald-500/30'
-                                          : 'bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
-                                      }`}
-                                    >
-                                      <Power className="w-4 h-4" />
-                                    </motion.button>
-                                  )}
-                                </div>
-
-                                {/* Dynamic Protocol Quick Selector (Metode 1 on Dashboard AC Card) */}
-                                <div className="flex items-center gap-1.5 pt-2 border-t border-slate-200/60 dark:border-zinc-800/70">
-                                  <select
-                                    aria-label={`Protokol IR ${ac.name}`}
-                                    disabled={isAcBusy}
-                                    value={
-                                      dashboardProtoDrafts[ac.id] ||
-                                      ac.protocol.toUpperCase()
-                                    }
-                                    onChange={(e) =>
-                                      setDashboardProtoDrafts((prev) => ({
-                                        ...prev,
-                                        [ac.id]: e.target.value,
-                                      }))
-                                    }
-                                    className="flex-1 min-w-0 h-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 text-[11px] font-semibold text-slate-700 dark:text-zinc-200 disabled:opacity-50"
-                                  >
-                                    {DYNAMIC_IR_PROTOCOL_OPTIONS.map((opt) => (
-                                      <option
-                                        key={opt.protocol}
-                                        value={opt.protocol}
-                                      >
-                                        {opt.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <button
-                                    type="button"
-                                    disabled={
-                                      applyingProtoAppId === ac.id || isAcBusy
-                                    }
-                                    onClick={() => {
-                                      const chosenProto = (
-                                        dashboardProtoDrafts[ac.id] ||
-                                        ac.protocol
-                                      ).toUpperCase();
-                                      const opt =
-                                        getDynamicProtocolOption(chosenProto);
-                                      void handleApplyDynamicProtocol({
-                                        esp32Id: ac.esp32Id,
-                                        applianceId: ac.id,
-                                        protocol: opt.protocol,
-                                        brand: opt.brand,
-                                        bits: opt.bits,
-                                        state: ac.state,
-                                      });
-                                    }}
-                                    className="h-8 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 px-2.5 text-[11px] font-bold text-sky-600 dark:text-sky-400 whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors inline-flex items-center gap-1"
-                                  >
-                                    {applyingProtoAppId === ac.id ? (
-                                      <>
-                                        <Loader2 className="w-3 h-3 animate-spin" />
-                                        <span>ESP...</span>
-                                      </>
-                                    ) : (
-                                      'Terapkan'
-                                    )}
-                                  </button>
-                                </div>
-
-                                {/* Bottom Row: Target Temperature & Link to /control/[applianceId] */}
-                                <div className="flex items-center justify-between pt-2.5 border-t border-slate-200/60 dark:border-zinc-800/70">
-                                  <div className="flex items-center gap-2 font-mono tabular-nums text-xs">
-                                    <span
-                                      className={`font-bold ${
-                                        ac.state.power
-                                          ? 'text-emerald-600 dark:text-emerald-400'
-                                          : 'text-slate-400 dark:text-zinc-500'
-                                      }`}
-                                    >
-                                      {ac.state.power ? 'ON' : 'OFF'}
-                                    </span>
-                                    <span className="text-slate-300 dark:text-zinc-700">
-                                      ·
-                                    </span>
-                                    <span className="text-sm font-bold text-slate-900 dark:text-zinc-100">
-                                      {ac.state.temp}°C
-                                    </span>
-                                    <span className="text-slate-300 dark:text-zinc-700">
-                                      ·
-                                    </span>
-                                    <span className="inline-flex items-center gap-1 uppercase text-slate-500 dark:text-zinc-400">
-                                      <ModeIcon className="w-3 h-3 text-sky-500" />
-                                      <span>{ac.state.mode}</span>
+                                    <span className="text-[11px] text-slate-400 dark:text-zinc-500">
+                                      {ac.state.power ? 'Aktif' : 'Standby'}
                                     </span>
                                   </div>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedApplianceId(ac.id);
-                                      setActiveNav('controller');
-                                    }}
-                                    className="h-8 inline-flex items-center gap-1 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 px-3 text-xs font-bold text-sky-600 dark:text-sky-400 hover:border-sky-500/40 transition-colors"
-                                  >
-                                    <span>Kontrol</span>
-                                    <ArrowUpRight className="w-3.5 h-3.5" />
-                                  </button>
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     );
                   }))}

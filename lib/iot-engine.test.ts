@@ -24,6 +24,8 @@ import {
   hasDuplicateProtocolInHub,
   formatFriendlyDeviceName,
   formatFriendlyCommandSummary,
+  hasAcDraftChanged,
+  formatAcDraftSummary,
 } from './iot-engine';
 
 test('FR-B1: isEsp32Online detects online within 90 seconds and offline after 90 seconds', () => {
@@ -312,6 +314,28 @@ test('formatFriendlyDeviceName and formatFriendlyCommandSummary translate hardwa
   assert.equal(
     formatFriendlyCommandSummary('[CH 1] Power ON • 24°C • Mode Cool'),
     'Power ON • 24°C • Mode Cool'
+  );
+});
+
+test('hasAcDraftChanged and formatAcDraftSummary stage multi-step remote changes cleanly before sending', () => {
+  const saved = {
+    power: true,
+    temp: 24,
+    mode: 'cool' as const,
+    fan: 'auto' as const,
+    swing: false,
+  };
+  assert.equal(hasAcDraftChanged(saved, { ...saved }), false);
+  assert.equal(hasAcDraftChanged(saved, { ...saved, temp: 16 }), true);
+  assert.equal(hasAcDraftChanged(saved, { ...saved, mode: 'dry' }), true);
+  assert.equal(hasAcDraftChanged(saved, { ...saved, swing: true }), true);
+  assert.equal(
+    formatAcDraftSummary({ ...saved, temp: 16, fan: 'med', swing: true }),
+    'ON · Cool · 16°C · Fan Med · Swing'
+  );
+  assert.equal(
+    formatAcDraftSummary({ ...saved, power: false, temp: 16 }),
+    'OFF (Standby · 16°C)'
   );
 });
 

@@ -1378,5 +1378,36 @@ export function formatFriendlyCommandSummary(rawSummary?: string | null): string
     .trim();
 }
 
+export function hasAcDraftChanged(saved: ACState, draft: ACState): boolean {
+  return (
+    saved.power !== draft.power ||
+    clampTemperature(saved.temp) !== clampTemperature(draft.temp) ||
+    saved.mode !== draft.mode ||
+    saved.fan !== draft.fan ||
+    saved.swing !== draft.swing
+  );
+}
+
+export function formatAcDraftSummary(draft: ACState): string {
+  if (!draft.power) {
+    return `OFF (Standby · ${clampTemperature(draft.temp)}°C)`;
+  }
+  const modeLabel =
+    draft.mode === 'cool'
+      ? 'Cool'
+      : draft.mode === 'dry'
+      ? 'Dry'
+      : draft.mode === 'fan'
+      ? 'Fan'
+      : 'Auto';
+  const fanLabel =
+    draft.fan === 'med'
+      ? 'Med'
+      : draft.fan.charAt(0).toUpperCase() + draft.fan.slice(1);
+  return `ON · ${modeLabel} · ${clampTemperature(draft.temp)}°C · Fan ${fanLabel}${
+    draft.swing ? ' · Swing' : ''
+  }`;
+}
+
 
 
