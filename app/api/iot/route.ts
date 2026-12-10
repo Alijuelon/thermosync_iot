@@ -210,12 +210,14 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       });
 
-      // Mark any older unexecuted pending commands as timeout so only real ESP8266 PATCH sets status='executed'
+      // Mark any older unexecuted pending commands for THIS remote as timeout
       try {
         const supabase = getSupabaseServerClient();
         await supabase
           .from('device_commands')
           .update({ status: 'timeout' })
+          .eq('esp32_id', esp32.id)
+          .eq('appliance_id', appliance.id)
           .eq('status', 'pending');
       } catch {
         // Ignore cleanup error
@@ -391,12 +393,13 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       });
 
-      // Mark older unexecuted pending commands as timeout so only real ESP8266 PATCH sets status='executed'
+      // Mark older unexecuted hardware pending commands on this ESP node as timeout
       try {
         const supabase = getSupabaseServerClient();
         await supabase
           .from('device_commands')
           .update({ status: 'timeout' })
+          .eq('esp32_id', esp32Id)
           .eq('status', 'pending');
       } catch {
         // Ignore cleanup error
@@ -483,12 +486,13 @@ export async function POST(req: NextRequest) {
         createdAt: nowIso,
       });
 
-      // Mark older unexecuted pending commands as timeout so only real ESP8266 PATCH sets status='executed'
+      // Mark older unexecuted pending commands on this ESP node as timeout
       try {
         const supabase = getSupabaseServerClient();
         await supabase
           .from('device_commands')
           .update({ status: 'timeout' })
+          .eq('esp32_id', esp32Id)
           .eq('status', 'pending');
       } catch {
         // Ignore cleanup error

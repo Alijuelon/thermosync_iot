@@ -26,6 +26,8 @@ import {
   formatFriendlyCommandSummary,
   hasAcDraftChanged,
   formatAcDraftSummary,
+  createUniqueApplianceId,
+  suggestUniqueRemoteName,
 } from './iot-engine';
 
 test('FR-B1: isEsp32Online detects online within 90 seconds and offline after 90 seconds', () => {
@@ -338,6 +340,94 @@ test('hasAcDraftChanged and formatAcDraftSummary stage multi-step remote changes
     'OFF (Standby · 16°C)'
   );
 });
+
+test('syncAppliancesWithLiveTelemetry keeps multiple remotes on the same ESP ID and protocol strictly independent', () => {
+  const now = 1_700_000_000_000;
+  const seed = createInitialSeedData(now);
+
+  const remoteA = {
+    ...seed.appliances[0],
+    id: 'ac-kamar-1',
+    esp32Id: 'esp8266-utama',
+    name: 'AC Kamar 1',
+    protocol: 'COOLIX',
+    state: { power: true, temp: 18, mode: 'cool' as const, fan: 'high' as const, swing: true },
+    lastUpdated: new Date(now - 60_000).toISOString(),
+  };
+  const remoteB = {
+    ...seed.appliances[1],
+    id: 'ac-kamar-2',
+    esp32Id: 'esp8266-utama',
+    name: 'AC Kamar 2',
+    protocol: 'COOLIX',
+    state: { power: false, temp: 26, mode: 'dry' as const, fan: 'low' as const, swing: false },
+    lastUpdated: new Date(now - 50_000).toISOString(),
+  };
+
+  // Generic hub telemetry (no applianceId) must NOT overwrite sibling remotes sharing esp8266-utama + COOLIX
+  const hubWithGenericTelemetry = {
+    ...seed.esp32Nodes[0],
+    id: 'esp8266-utama',
+    liveAcState: {
+      power: true,
+      temp: 22,
+      mode: 'cool' as const,
+      fan: 'auto' as const,
+      protocol: 'COOLIX',
+      updatedAt: new Date(now - 5_000).toISOString(),
+    },
+  };
+
+  const isolated = syncAppliancesWithLiveTelemetry(
+    [remoteA, remoteB],
+    [hubWithGenericTelemetry]
+  );
+  assert.equal(isolated[0].state.temp, 18);
+  assert.equal(isolated[0].state.power, true);
+  assert.equal(isolated[1].state.temp, 26);
+  assert.equal(isolated[1].state.power, false);
+  assert.equal(isolated[1].state.mode, 'dry');
+
+  // Targeted telemetry with applianceId updates ONLY that specific remote
+  const hubWithTargetedTelemetry = {
+    ...hubWithGenericTelemetry,
+    liveAcState: {
+      ...hubWithGenericTelemetry.liveAcState,
+      applianceId: 'ac-kamar-1',
+      temp: 16,
+      power: true,
+    },
+  };
+  const targeted = syncAppliancesWithLiveTelemetry(
+    [remoteA, remoteB],
+    [hubWithTargetedTelemetry]
+  );
+  assert.equal(targeted[0].state.temp, 16);
+  assert.equal(targeted[1].state.temp, 26);
+  assert.equal(targeted[1].state.power, false);
+});
+
+test('createUniqueApplianceId and suggestUniqueRemoteName generate unique IDs and distinct remote names', () => {
+  const id1 = createUniqueApplianceId(['ac-1']);
+  const id2 = createUniqueApplianceId([id1, 'ac-1']);
+  assert.ok(id1.startsWith('ac-'));
+  assert.notEqual(id1, id2);
+  assert.notEqual(id1, 'ac-1');
+
+  assert.equal(
+    suggestUniqueRemoteName('AC Midea (SKEM)', []),
+    'AC Midea (SKEM)'
+  );
+  assert.equal(
+    suggestUniqueRemoteName('AC Midea (SKEM)', ['AC Midea (SKEM)']),
+    'AC Midea (SKEM) 2'
+  );
+  assert.equal(
+    suggestUniqueRemoteName('AC Midea (SKEM)', ['ac midea (skem)', 'AC Midea (SKEM) 2']),
+    'AC Midea (SKEM) 3'
+  );
+});
+
 
 
 

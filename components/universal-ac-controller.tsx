@@ -42,6 +42,7 @@ import {
   formatFriendlyDeviceName,
   hasAcDraftChanged,
   formatAcDraftSummary,
+  suggestUniqueRemoteName,
   type ACAppliance,
   type ESP32Node,
   type ACState,
@@ -68,12 +69,20 @@ interface UniversalACControllerProps {
     nextPartial: Partial<ACState>,
     source?: CommandSource,
     options?: { simulateTimeout?: boolean }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   syncState: {
     status: 'idle' | 'sending' | 'confirmed' | 'remote_synced' | 'timeout_error';
     message: string;
     latencyMs?: number;
   };
+  syncByAppId?: Record<
+    string,
+    {
+      status: 'sending' | 'confirmed' | 'timeout_error';
+      message: string;
+      latencyMs?: number;
+    }
+  >;
   onRefreshSync: () => Promise<void> | void;
   onTriggerLearnIr?: (
     esp32Id: string
@@ -136,6 +145,7 @@ export function UniversalACController({
   onSelectAppliance,
   onDispatchStateChange,
   syncState,
+  syncByAppId = {},
   onRefreshSync,
   onTriggerLearnIr,
   onTriggerStopLearnIr,
@@ -167,9 +177,9 @@ export function UniversalACController({
 
   const [isRefreshingHeader, setIsRefreshingHeader] = useState<boolean>(false);
 
-  // Per-remote Pop-up controller state (draft adjustments before explicit Kirim)
+  // Per-remote Pop-up controller state (strictly keyed by ac.id so every remote has independent staged controls)
   const [popupApplianceId, setPopupApplianceId] = useState<string | null>(null);
-  const [draftState, setDraftState] = useState<ACState | null>(null);
+  const [draftByAppId, setDraftByAppId] = useState<Record<string, ACState>>({});
   const [sendingPopupAppId, setSendingPopupAppId] = useState<string | null>(
     null
   );
@@ -178,21 +188,57 @@ export function UniversalACController({
     ? appliances.find((a) => a.id === popupApplianceId) || null
     : null;
 
-  const openRemotePopup = (ac: ACAppliance) => {
-    onSelectAppliance(ac.id);
-    setPopupApplianceId(ac.id);
-    setDraftState({
+  const getDraftForAppliance = (ac: ACAppliance): ACState => {
+    const existing = draftByAppId[ac.id];
+    if (existing) return existing;
+    return {
       power: ac.state.power,
       temp: clampTemperature(ac.state.temp),
       mode: ac.state.mode,
       fan: ac.state.fan,
       swing: ac.state.swing,
+    };
+  };
+
+  const updateDraftForAppliance = (
+    ac: ACAppliance,
+    updater: (prev: ACState) => ACState
+  ) => {
+    setDraftByAppId((prev) => {
+      const base = prev[ac.id] || {
+        power: ac.state.power,
+        temp: clampTemperature(ac.state.temp),
+        mode: ac.state.mode,
+        fan: ac.state.fan,
+        swing: ac.state.swing,
+      };
+      return {
+        ...prev,
+        [ac.id]: updater(base),
+      };
     });
+  };
+
+  const clearDraftForAppliance = (appId: string) => {
+    setDraftByAppId((prev) => {
+      if (!(appId in prev)) return prev;
+      const next = { ...prev };
+      delete next[appId];
+      return next;
+    });
+  };
+
+  const draftState = popupAppliance
+    ? getDraftForAppliance(popupAppliance)
+    : null;
+
+  const openRemotePopup = (ac: ACAppliance) => {
+    onSelectAppliance(ac.id);
+    setPopupApplianceId(ac.id);
   };
 
   const closeRemotePopup = () => {
     setPopupApplianceId(null);
-    setDraftState(null);
   };
 
   useEffect(() => {
@@ -200,7 +246,6 @@ export function UniversalACController({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPopupApplianceId(null);
-        setDraftState(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -274,7 +319,10 @@ export function UniversalACController({
     customApplianceName !== null
       ? customApplianceName
       : activeMatchedProfile
-      ? `AC ${activeMatchedProfile.brand}`
+      ? suggestUniqueRemoteName(
+          `AC ${activeMatchedProfile.brand}`,
+          appliances.map((a) => a.name)
+        )
       : '';
 
   const samePinCollision = activeMatchedProfile
@@ -708,7 +756,7 @@ export function UniversalACController({
           aria-label="Daftar Kartu Remote AC"
           className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-stretch"
         >
-          {appliances.map((ac) => {
+          {appliances.map((ac, index) => {
             const parentHub = esp32Nodes.find((e) => e.id === ac.esp32Id);
             const isOnline = parentHub
               ? isEsp32Online(parentHub.lastSeen, nowMs)
@@ -720,10 +768,14 @@ export function UniversalACController({
             const displayTemp = clampTemperature(temp);
             const isCardBusy = Boolean(pendingApplianceActions[ac.id]);
             const isSelectedCard = selectedApplianceId === ac.id;
-            const isWaitingGlobal =
-              isSelectedCard && syncState.status === 'sending';
+            const cardSync = syncByAppId[ac.id];
+            const isWaitingCard =
+              cardSync?.status === 'sending' ||
+              (isSelectedCard && syncState.status === 'sending' && isCardBusy);
             const quickPowerDisabled =
-              !isOnline || isCardBusy || isWaitingGlobal;
+              !isOnline || isCardBusy || isWaitingCard;
+            const cardDraft = getDraftForAppliance(ac);
+            const hasUnsentCardDraft = hasAcDraftChanged(ac.state, cardDraft);
 
             const modeLabel =
               mode === 'cool'
@@ -742,18 +794,24 @@ export function UniversalACController({
             return (
               <article
                 key={ac.id}
+                data-remote-id={ac.id}
                 className={`rounded-3xl border bg-white dark:bg-zinc-900/90 p-5 flex flex-col justify-between gap-4 shadow-xs transition-colors ${
                   popupApplianceId === ac.id || isSelectedCard
                     ? 'border-sky-500/60 dark:border-sky-500/50'
                     : 'border-slate-200/80 dark:border-zinc-800/80 hover:border-sky-400/60 dark:hover:border-sky-500/40'
                 }`}
               >
-                {/* Card Header: Name, Metadata, Quick Power */}
+                {/* Card Header: Name, Unique Remote Badge, Quick Power */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <h2 className="text-base font-bold text-slate-900 dark:text-zinc-50 truncate">
-                      {ac.name}
-                    </h2>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="inline-flex items-center justify-center rounded-md bg-slate-100 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono font-bold text-slate-600 dark:text-zinc-300 shrink-0">
+                        #{index + 1}
+                      </span>
+                      <h2 className="text-base font-bold text-slate-900 dark:text-zinc-50 truncate">
+                        {ac.name}
+                      </h2>
+                    </div>
                     <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 truncate">
                       <span>{ac.brand}</span>
                       <span aria-hidden="true" className="mx-1">
@@ -834,6 +892,11 @@ export function UniversalACController({
                           }`
                         : `Standby · Terakhir ${displayTemp}°C (${modeLabel})`}
                     </p>
+                    {hasUnsentCardDraft && (
+                      <p className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 truncate">
+                        Draft siap kirim: {formatAcDraftSummary(cardDraft)}
+                      </p>
+                    )}
                   </div>
 
                   <span className="inline-flex items-center gap-1 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 group-hover:border-sky-500/50 px-3 py-2 text-xs font-bold text-sky-600 dark:text-sky-400 shrink-0 transition-colors">
@@ -842,7 +905,7 @@ export function UniversalACController({
                   </span>
                 </button>
 
-                {/* Card Footer: Sync & Offline Status */}
+                {/* Card Footer: Per-Remote Sync & Offline Status */}
                 <div className="pt-2 border-t border-slate-100 dark:border-zinc-800/80 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
                   {isCardBusy ? (
                     <span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-semibold truncate">
@@ -854,18 +917,18 @@ export function UniversalACController({
                       <WifiOff className="w-3 h-3 shrink-0" />
                       <span>Perangkat terputus ({lastSeenLabel})</span>
                     </span>
-                  ) : isSelectedCard && syncState.status === 'confirmed' ? (
+                  ) : cardSync?.status === 'confirmed' ? (
                     <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium truncate">
                       <CheckCircle2 className="w-3 h-3 shrink-0" />
                       <span>
                         Terkirim{' '}
-                        {syncState.latencyMs ? `(${syncState.latencyMs}ms)` : ''}
+                        {cardSync.latencyMs ? `(${cardSync.latencyMs}ms)` : ''}
                       </span>
                     </span>
-                  ) : isSelectedCard && syncState.status === 'timeout_error' ? (
+                  ) : cardSync?.status === 'timeout_error' ? (
                     <span className="inline-flex items-center gap-1.5 text-rose-600 dark:text-rose-400 font-medium truncate">
                       <AlertTriangle className="w-3 h-3 shrink-0" />
-                      <span>{syncState.message}</span>
+                      <span>{cardSync.message}</span>
                     </span>
                   ) : (
                     <span className="truncate">
@@ -938,7 +1001,7 @@ export function UniversalACController({
               const targetId = popupAppliance.id;
               setSendingPopupAppId(targetId);
               try {
-                await onDispatchStateChange(
+                const ok = await onDispatchStateChange(
                   targetId,
                   {
                     power: draftState.power,
@@ -949,6 +1012,9 @@ export function UniversalACController({
                   },
                   'Web'
                 );
+                if (ok !== false) {
+                  clearDraftForAppliance(targetId);
+                }
               } finally {
                 setSendingPopupAppId((prev) =>
                   prev === targetId ? null : prev
@@ -1004,9 +1070,10 @@ export function UniversalACController({
                       <button
                         type="button"
                         onClick={() =>
-                          setDraftState((prev) =>
-                            prev ? { ...prev, power: !prev.power } : prev
-                          )
+                          updateDraftForAppliance(popupAppliance, (prev) => ({
+                            ...prev,
+                            power: !prev.power,
+                          }))
                         }
                         aria-label={
                           draftState.power
@@ -1042,15 +1109,11 @@ export function UniversalACController({
                         aria-label={`Turunkan suhu ${popupAppliance.name}`}
                         disabled={draftTemp <= MIN_AC_TEMP}
                         onClick={() =>
-                          setDraftState((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  power: true,
-                                  temp: clampTemperature(prev.temp - 1),
-                                }
-                              : prev
-                          )
+                          updateDraftForAppliance(popupAppliance, (prev) => ({
+                            ...prev,
+                            power: true,
+                            temp: clampTemperature(prev.temp - 1),
+                          }))
                         }
                         className="w-11 h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40 transition-colors shrink-0"
                       >
@@ -1086,15 +1149,11 @@ export function UniversalACController({
                         aria-label={`Naikkan suhu ${popupAppliance.name}`}
                         disabled={draftTemp >= MAX_AC_TEMP}
                         onClick={() =>
-                          setDraftState((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  power: true,
-                                  temp: clampTemperature(prev.temp + 1),
-                                }
-                              : prev
-                          )
+                          updateDraftForAppliance(popupAppliance, (prev) => ({
+                            ...prev,
+                            power: true,
+                            temp: clampTemperature(prev.temp + 1),
+                          }))
                         }
                         className="w-11 h-11 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex items-center justify-center text-slate-800 dark:text-zinc-100 hover:border-sky-500/50 disabled:opacity-40 transition-colors shrink-0"
                       >
@@ -1117,11 +1176,11 @@ export function UniversalACController({
                           const nextVal = clampTemperature(
                             Number(e.target.value)
                           );
-                          setDraftState((prev) =>
-                            prev
-                              ? { ...prev, power: true, temp: nextVal }
-                              : prev
-                          );
+                          updateDraftForAppliance(popupAppliance, (prev) => ({
+                            ...prev,
+                            power: true,
+                            temp: nextVal,
+                          }));
                         }}
                         className="w-full h-2 accent-sky-500 cursor-pointer"
                       />
@@ -1158,10 +1217,13 @@ export function UniversalACController({
                               key={item.id}
                               type="button"
                               onClick={() =>
-                                setDraftState((prev) =>
-                                  prev
-                                    ? { ...prev, power: true, mode: item.id }
-                                    : prev
+                                updateDraftForAppliance(
+                                  popupAppliance,
+                                  (prev) => ({
+                                    ...prev,
+                                    power: true,
+                                    mode: item.id,
+                                  })
                                 )
                               }
                               className={`h-9 flex items-center justify-center gap-1 rounded-lg px-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -1204,10 +1266,13 @@ export function UniversalACController({
                               key={item.id}
                               type="button"
                               onClick={() =>
-                                setDraftState((prev) =>
-                                  prev
-                                    ? { ...prev, power: true, fan: item.id }
-                                    : prev
+                                updateDraftForAppliance(
+                                  popupAppliance,
+                                  (prev) => ({
+                                    ...prev,
+                                    power: true,
+                                    fan: item.id,
+                                  })
                                 )
                               }
                               className={`h-9 rounded-xl px-2 text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
@@ -1228,11 +1293,11 @@ export function UniversalACController({
                       <button
                         type="button"
                         onClick={() =>
-                          setDraftState((prev) =>
-                            prev
-                              ? { ...prev, power: true, swing: !prev.swing }
-                              : prev
-                          )
+                          updateDraftForAppliance(popupAppliance, (prev) => ({
+                            ...prev,
+                            power: true,
+                            swing: !prev.swing,
+                          }))
                         }
                         className={`h-9 w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold border transition-colors whitespace-nowrap ${
                           draftState.swing
@@ -1278,13 +1343,7 @@ export function UniversalACController({
                           type="button"
                           disabled={isSendingNow}
                           onClick={() =>
-                            setDraftState({
-                              power: popupAppliance.state.power,
-                              temp: clampTemperature(popupAppliance.state.temp),
-                              mode: popupAppliance.state.mode,
-                              fan: popupAppliance.state.fan,
-                              swing: popupAppliance.state.swing,
-                            })
+                            clearDraftForAppliance(popupAppliance.id)
                           }
                           aria-label="Reset perubahan remote"
                           className="h-11 inline-flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 hover:bg-slate-100 dark:hover:bg-zinc-800 px-3.5 text-xs font-bold text-slate-700 dark:text-zinc-200 disabled:opacity-45 shrink-0"
@@ -1553,7 +1612,12 @@ export function UniversalACController({
                           onClick={() => {
                             setBaselineTopCodeId(topNodeCode?.id || '');
                             setSelectedCodeId(item.id);
-                            setCustomApplianceName(`AC ${matched.brand}`);
+                            setCustomApplianceName(
+                              suggestUniqueRemoteName(
+                                `AC ${matched.brand}`,
+                                appliances.map((a) => a.name)
+                              )
+                            );
                             setNameError('');
                           }}
                           className={`rounded-2xl border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 cursor-pointer transition-colors ${
@@ -1717,11 +1781,12 @@ export function UniversalACController({
                       </div>
 
                       {samePinCollision && (
-                        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-200">
-                          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                        <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 flex items-center gap-2 text-xs text-sky-800 dark:text-sky-200">
+                          <Sparkles className="w-4 h-4 text-sky-500 shrink-0" />
                           <span>
-                            Sinyal ini juga dipakai oleh{' '}
-                            <strong>{samePinCollision.name}</strong>.
+                            Satu perangkat dengan{' '}
+                            <strong>{samePinCollision.name}</strong> — remote
+                            baru tetap disimpan unik dengan kontrol terpisah.
                           </span>
                         </div>
                       )}

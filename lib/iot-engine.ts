@@ -72,6 +72,7 @@ export interface LiveAcTelemetryState {
   mode: ACMode;
   fan: FanSpeed;
   protocol: string;
+  applianceId?: string;
   updatedAt?: string;
 }
 
@@ -817,8 +818,11 @@ export function syncAppliancesWithLiveTelemetry(
   }
 
   const countByHub = new Map<string, number>();
+  const protocolCountByHub = new Map<string, number>();
   for (const app of appliances) {
     countByHub.set(app.esp32Id, (countByHub.get(app.esp32Id) || 0) + 1);
+    const protoKey = `${app.esp32Id}|${app.protocol.trim().toUpperCase()}`;
+    protocolCountByHub.set(protoKey, (protocolCountByHub.get(protoKey) || 0) + 1);
   }
 
   return appliances.map((app) => {
@@ -831,10 +835,21 @@ export function syncAppliancesWithLiveTelemetry(
     if (Number.isNaN(liveTs)) return app;
     if (!Number.isNaN(appTs) && liveTs <= appTs) return app;
 
-    const isSingleAcHub = (countByHub.get(app.esp32Id) || 0) === 1;
-    const protocolMatches =
-      live.protocol.trim().toUpperCase() === app.protocol.trim().toUpperCase();
-    if (!isSingleAcHub && !protocolMatches) return app;
+    // If live telemetry explicitly targets a single remote ID, never bleed to siblings
+    if (live.applianceId) {
+      if (live.applianceId !== app.id) return app;
+    } else {
+      const isSingleAcHub = (countByHub.get(app.esp32Id) || 0) === 1;
+      const normProto = app.protocol.trim().toUpperCase();
+      const protocolMatches = live.protocol.trim().toUpperCase() === normProto;
+      const sameProtoCount =
+        protocolCountByHub.get(`${app.esp32Id}|${normProto}`) || 0;
+
+      // When multiple remotes share the same ESP ID and protocol, preserve each remote's independent state
+      if (!isSingleAcHub && (!protocolMatches || sameProtoCount > 1)) {
+        return app;
+      }
+    }
 
     return {
       ...app,
@@ -1408,6 +1423,35 @@ export function formatAcDraftSummary(draft: ACState): string {
     draft.swing ? ' · Swing' : ''
   }`;
 }
+
+export function createUniqueApplianceId(existingIds?: Iterable<string>): string {
+  const existing = new Set<string>(existingIds || []);
+  let candidate = '';
+  do {
+    const rand = Math.random().toString(36).slice(2, 7);
+    candidate = `ac-${Date.now()}-${rand}`;
+  } while (existing.has(candidate));
+  return candidate;
+}
+
+export function suggestUniqueRemoteName(
+  baseName: string,
+  existingNames: Iterable<string>
+): string {
+  const cleanBase = baseName.trim() || 'AC Remote';
+  const normalizedExisting = new Set<string>(
+    Array.from(existingNames, (n) => n.trim().toLowerCase()).filter(Boolean)
+  );
+  if (!normalizedExisting.has(cleanBase.toLowerCase())) {
+    return cleanBase;
+  }
+  let counter = 2;
+  while (normalizedExisting.has(`${cleanBase} ${counter}`.toLowerCase())) {
+    counter += 1;
+  }
+  return `${cleanBase} ${counter}`;
+}
+
 
 
 

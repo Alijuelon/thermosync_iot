@@ -702,8 +702,11 @@ def sync_appliances_with_live(
 ) -> List[Dict[str, Any]]:
     node_map = {n["id"]: n for n in nodes}
     count_by_hub: Dict[str, int] = {}
+    proto_count_by_hub: Dict[str, int] = {}
     for app in appliances:
         count_by_hub[app["esp32Id"]] = count_by_hub.get(app["esp32Id"], 0) + 1
+        proto_key = f"{app['esp32Id']}|{str(app.get('protocol') or '').strip().upper()}"
+        proto_count_by_hub[proto_key] = proto_count_by_hub.get(proto_key, 0) + 1
 
     result = []
     for app in appliances:
@@ -719,14 +722,19 @@ def sync_appliances_with_live(
             result.append(app)
             continue
 
-        is_single = count_by_hub.get(app["esp32Id"], 0) == 1
-        proto_matches = (
-            str(live.get("protocol") or "").strip().upper()
-            == str(app.get("protocol") or "").strip().upper()
-        )
-        if not is_single and not proto_matches:
-            result.append(app)
-            continue
+        target_app_id = live.get("applianceId")
+        if target_app_id:
+            if target_app_id != app["id"]:
+                result.append(app)
+                continue
+        else:
+            is_single = count_by_hub.get(app["esp32Id"], 0) == 1
+            norm_proto = str(app.get("protocol") or "").strip().upper()
+            proto_matches = str(live.get("protocol") or "").strip().upper() == norm_proto
+            same_proto_count = proto_count_by_hub.get(f"{app['esp32Id']}|{norm_proto}", 0)
+            if not is_single and (not proto_matches or same_proto_count > 1):
+                result.append(app)
+                continue
 
         updated = dict(app)
         updated["state"] = {
@@ -1443,7 +1451,15 @@ def api_iot():
         }
 
         enqueue_command_mem(cmd_id, esp32["id"], "set_ac", payload, ts)
-        sb_update("device_commands", {"status": "eq.pending"}, {"status": "timeout"})
+        sb_update(
+            "device_commands",
+            {
+                "esp32_id": f"eq.{esp32['id']}",
+                "appliance_id": f"eq.{appliance['id']}",
+                "status": "eq.pending",
+            },
+            {"status": "timeout"},
+        )
         ok, err = insert_command_in_supabase(command_obj, "set_ac")
 
         return jsonify(
@@ -1584,7 +1600,11 @@ def api_iot():
         }
 
         enqueue_command_mem(cmd_id, esp32_id, fw_cmd, payload, ts)
-        sb_update("device_commands", {"status": "eq.pending"}, {"status": "timeout"})
+        sb_update(
+            "device_commands",
+            {"esp32_id": f"eq.{esp32_id}", "status": "eq.pending"},
+            {"status": "timeout"},
+        )
         ok, err = insert_command_in_supabase(command_obj, fw_cmd)
         return jsonify(
             {"ok": ok, "persisted": ok, "error": err, "command": command_obj}
@@ -1638,7 +1658,11 @@ def api_iot():
         }
 
         enqueue_command_mem(cmd_id, esp32_id, "set_ac", payload, ts)
-        sb_update("device_commands", {"status": "eq.pending"}, {"status": "timeout"})
+        sb_update(
+            "device_commands",
+            {"esp32_id": f"eq.{esp32_id}", "status": "eq.pending"},
+            {"status": "timeout"},
+        )
         ok, err = insert_command_in_supabase(command_obj, "set_ac")
         return jsonify(
             {"ok": ok, "persisted": ok, "error": err, "command": command_obj}
