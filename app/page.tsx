@@ -307,10 +307,10 @@ export default function ThermoSyncApp() {
     refreshBackendRef.current = loadFromBackend;
     void loadFromBackend();
 
-    // Sync live ESP8266 heartbeat, telemetry, and AC state every 10s as fallback to Realtime
+    // Sync live ESP8266 heartbeat, telemetry, and AC state every 3s for real-time Next.js updates
     const syncPollTimer = setInterval(() => {
       if (!isCancelled) void loadFromBackend();
-    }, 10000);
+    }, 3000);
 
     // Tick local clock every 5s so offline detection (>90s without heartbeat) updates promptly
     const tickTimer = setInterval(() => {

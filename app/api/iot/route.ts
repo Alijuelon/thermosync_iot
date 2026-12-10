@@ -3,6 +3,7 @@ import {
   buildFullStatePayload,
   formatCommandSummary,
   hashDeviceToken,
+  syncAppliancesWithLiveTelemetry,
   type ESP32Node,
   type ACAppliance,
   type DeviceCommand,
@@ -19,7 +20,13 @@ import {
   fetchPendingCommandsForNode,
 } from '@/lib/supabase-iot-repo';
 import { getSupabaseServerClient } from '@/lib/supabase';
-import { enqueueDirectEspCommand } from '@/lib/esp-command-queue';
+import {
+  enqueueDirectEspCommand,
+  getAllLiveEspNodeSnapshots,
+  getAllLiveLearnedIrCodes,
+  isDirectEspCommandExecuted,
+  mergeLiveMemoryNodes,
+} from '@/lib/esp-command-queue';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,21 +40,55 @@ function extractBearerToken(req: NextRequest, fallbackToken?: string): string {
 
 export async function GET() {
   const dbSnapshot = await fetchAllFromSupabase();
+  const liveSnapshots = getAllLiveEspNodeSnapshots();
+  const liveLearned = getAllLiveLearnedIrCodes();
 
-  if (dbSnapshot.schemaReady) {
+  if (dbSnapshot.schemaReady || liveSnapshots.length > 0) {
+    const mergedNodes = mergeLiveMemoryNodes(dbSnapshot.esp32Nodes || []);
+    const baseAppliances = dbSnapshot.appliances || [];
+    const syncedAppliances = syncAppliancesWithLiveTelemetry(
+      baseAppliances,
+      mergedNodes
+    );
+
+    const dbLearned = dbSnapshot.learnedIrCodes || [];
+    const seenIrKeys = new Set(
+      dbLearned.map(
+        (c) =>
+          `${c.nodeId}|${c.protocol.toUpperCase()}|${c.bits}|${c.rawHex.toUpperCase()}`
+      )
+    );
+    const mergedLearned = [...dbLearned];
+    for (const liveCode of liveLearned) {
+      const k = `${liveCode.nodeId}|${liveCode.protocol.toUpperCase()}|${liveCode.bits}|${liveCode.rawHex.toUpperCase()}`;
+      if (!seenIrKeys.has(k)) {
+        seenIrKeys.add(k);
+        mergedLearned.unshift(liveCode);
+      }
+    }
+
+    const liveLogs = liveSnapshots.flatMap((s) => s.recentLogs);
+    const dbLogs = dbSnapshot.telemetryHistoryLogs || [];
+    const mergedLogs = [...liveLogs, ...dbLogs]
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      )
+      .slice(0, 60);
+
     return NextResponse.json({
       ok: true,
       source: 'supabase',
       supabase: {
-        connected: true,
-        schemaReady: true,
+        connected: dbSnapshot.connected,
+        schemaReady: dbSnapshot.schemaReady,
       },
       timestamp: new Date().toISOString(),
-      esp32Nodes: dbSnapshot.esp32Nodes || [],
-      appliances: dbSnapshot.appliances || [],
+      esp32Nodes: mergedNodes,
+      appliances: syncedAppliances,
       commands: dbSnapshot.commands || [],
-      learnedIrCodes: dbSnapshot.learnedIrCodes || [],
-      telemetryHistoryLogs: dbSnapshot.telemetryHistoryLogs || [],
+      learnedIrCodes: mergedLearned,
+      telemetryHistoryLogs: mergedLogs,
     });
   }
 
@@ -206,6 +247,21 @@ export async function POST(req: NextRequest) {
           { error: 'commandId wajib diisi' },
           { status: 400 }
         );
+      }
+
+      if (isDirectEspCommandExecuted(commandId)) {
+        if (targetAppliance?.id && targetAppliance?.esp32Id) {
+          await upsertApplianceInSupabase({
+            ...targetAppliance,
+            lastUpdated: new Date().toISOString(),
+          });
+        }
+        return NextResponse.json({
+          ok: true,
+          commandId,
+          status: 'executed',
+          executedAt: new Date().toISOString(),
+        });
       }
 
       const supabase = getSupabaseServerClient();

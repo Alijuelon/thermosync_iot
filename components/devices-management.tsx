@@ -884,12 +884,18 @@ export function DevicesManagement({
               <button
                 type="button"
                 onClick={() => {
+                  const runtimeEndpoint =
+                    typeof window !== 'undefined' &&
+                    !window.location.hostname.startsWith('ais-')
+                      ? `${window.location.origin}/api/esp`
+                      : undefined;
                   const text =
                     firmwareTab === 'cpp'
                       ? generateEsp32FirmwareCode({
                           nodeId: firmwareModalNode.id,
                           esp32Name: firmwareModalNode.name,
                           deviceToken: firmwareModalNode.deviceToken,
+                          apiEndpoint: runtimeEndpoint,
                         })
                       : firmwareTab === 'wiring'
                       ? ESP8266_WIRING_GUIDE
@@ -920,6 +926,11 @@ export function DevicesManagement({
                       nodeId: firmwareModalNode.id,
                       esp32Name: firmwareModalNode.name,
                       deviceToken: firmwareModalNode.deviceToken,
+                      apiEndpoint:
+                        typeof window !== 'undefined' &&
+                        !window.location.hostname.startsWith('ais-')
+                          ? `${window.location.origin}/api/esp`
+                          : undefined,
                     })
                   : firmwareTab === 'wiring'
                   ? ESP8266_WIRING_GUIDE
