@@ -5,8 +5,17 @@
  */
 
 export function getConfiguredFlaskBaseUrl(): string {
-  const raw = process.env.NEXT_PUBLIC_FLASK_API_URL || '';
-  return raw.trim().replace(/\/+$/, '');
+  const raw = (process.env.NEXT_PUBLIC_FLASK_API_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) {
+    return raw;
+  }
+  const isLocalHost = /^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(
+    raw
+  );
+  return `${isLocalHost ? 'http' : 'https'}://${raw}`;
 }
 
 export function getIotApiUrl(): string {
@@ -29,4 +38,8 @@ export function getDefaultEspApiUrl(): string | undefined {
     return `${window.location.origin}/api/esp`;
   }
   return undefined;
+}
+
+export function getApiServerLabel(): 'Flask API' | 'Next.js API' {
+  return getConfiguredFlaskBaseUrl() ? 'Flask API' : 'Next.js API';
 }

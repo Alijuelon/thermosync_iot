@@ -1,11 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   LayoutDashboard,
   Sliders,
-  Scan,
   Cpu,
   History,
   Sun,
@@ -29,6 +28,7 @@ import {
   Zap,
   WifiOff,
   RefreshCw,
+  Server,
 } from 'lucide-react';
 import {
   INITIAL_SEED_TIMESTAMP,
@@ -62,14 +62,17 @@ import {
 import { SparklineChart } from '@/components/sparkline-chart';
 import { PzemTelemetryPanel } from '@/components/pzem-telemetry-panel';
 import { UniversalACController } from '@/components/universal-ac-controller';
-import { AutomaticScannerWizard } from '@/components/automatic-scanner-wizard';
 import { DevicesManagement } from '@/components/devices-management';
 import { HistoryActivityView } from '@/components/history-activity-view';
-import { AuthModal, type UserSession } from '@/components/auth-modal';
+import {
+  AuthModal,
+  LoginForm,
+  type UserSession,
+} from '@/components/auth-modal';
 import { getSupabaseClient } from '@/lib/supabase';
-import { getIotApiUrl } from '@/lib/api-client';
+import { getIotApiUrl, getApiServerLabel } from '@/lib/api-client';
 
-type NavSection = 'dashboard' | 'controller' | 'scanner' | 'devices' | 'history';
+type NavSection = 'dashboard' | 'controller' | 'devices' | 'history';
 
 // Wait for real ESP8266 hardware execution confirmation (device_commands.status === 'executed')
 async function waitForEspCommandExecution(
@@ -131,6 +134,80 @@ async function waitForEspCommandExecution(
   };
 }
 
+const AUTH_STORAGE_KEY = 'thermosync_session_v1';
+const AUTH_EVENT_NAME = 'thermosync-auth-change';
+
+interface AuthStoreSnapshot {
+  checked: boolean;
+  user: UserSession | null;
+}
+
+const SERVER_AUTH_SNAPSHOT: AuthStoreSnapshot = { checked: false, user: null };
+let cachedRawSession: string | null | undefined = undefined;
+let cachedAuthSnapshot: AuthStoreSnapshot = { checked: true, user: null };
+
+function subscribeAuthStore(callback: () => void): () => void {
+  window.addEventListener('storage', callback);
+  window.addEventListener(AUTH_EVENT_NAME, callback);
+  return () => {
+    window.removeEventListener('storage', callback);
+    window.removeEventListener(AUTH_EVENT_NAME, callback);
+  };
+}
+
+function getClientAuthSnapshot(): AuthStoreSnapshot {
+  try {
+    const raw = window.localStorage.getItem(AUTH_STORAGE_KEY);
+    if (raw === cachedRawSession) {
+      return cachedAuthSnapshot;
+    }
+    cachedRawSession = raw;
+    if (!raw) {
+      cachedAuthSnapshot = { checked: true, user: null };
+      return cachedAuthSnapshot;
+    }
+    const parsed = JSON.parse(raw) as Partial<UserSession>;
+    const hasValidSession =
+      typeof parsed?.id === 'string' &&
+      parsed.id.trim().length > 0 &&
+      typeof parsed?.email === 'string' &&
+      parsed.email.trim().length > 0;
+    cachedAuthSnapshot = hasValidSession
+      ? {
+          checked: true,
+          user: {
+            id: String(parsed.id),
+            email: String(parsed.email),
+            name: String(
+              parsed.name || String(parsed.email).split('@')[0] || 'Pengguna'
+            ),
+            role: String(parsed.role || 'Pemilik Utama'),
+          },
+        }
+      : { checked: true, user: null };
+    return cachedAuthSnapshot;
+  } catch {
+    return cachedAuthSnapshot;
+  }
+}
+
+function getServerAuthSnapshot(): AuthStoreSnapshot {
+  return SERVER_AUTH_SNAPSHOT;
+}
+
+function setStoredAuthSession(user: UserSession | null): void {
+  try {
+    if (user) {
+      window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(user));
+    } else {
+      window.localStorage.removeItem(AUTH_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write error
+  }
+  window.dispatchEvent(new Event(AUTH_EVENT_NAME));
+}
+
 export default function ThermoSyncApp() {
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
   const [isDark, setIsDark] = useState<boolean>(false);
@@ -143,14 +220,12 @@ export default function ThermoSyncApp() {
   const [telemetryHistoryLogs, setTelemetryHistoryLogs] = useState<
     TelemetryHistoryRecord[]
   >([]);
-  const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [isRefreshingSync, setIsRefreshingSync] = useState<boolean>(false);
   const refreshBackendRef = useRef<(() => Promise<void>) | null>(null);
 
   const [selectedApplianceId, setSelectedApplianceId] = useState<string>('');
-  const [scannerTargetEsp32Id, setScannerTargetEsp32Id] = useState<
-    string | undefined
-  >(undefined);
+  const [isAddRemoteOpen, setIsAddRemoteOpen] = useState<boolean>(false);
 
   // Bulk "Nyalakan Semua" & "Matikan Semua" staggered queue feedback
   const [confirmBulkOffHubId, setConfirmBulkOffHubId] = useState<string | null>(
@@ -186,20 +261,41 @@ export default function ThermoSyncApp() {
     text: string;
   } | null>(null);
 
-  const [currentUser, setCurrentUser] = useState<UserSession | null>({
-    id: 'user-demo-1',
-    email: 'alijuelonsinaga01@gmail.com',
-    name: 'Josua',
-    role: 'Pemilik Utama',
-  });
+  const authSnapshot = useSyncExternalStore(
+    subscribeAuthStore,
+    getClientAuthSnapshot,
+    getServerAuthSnapshot
+  );
+  const authChecked = authSnapshot.checked;
+  const currentUser = authSnapshot.user;
+  const isLoadingData = Boolean(currentUser) && !hasLoadedOnce;
+
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
+  const [apiServerStatus, setApiServerStatus] = useState<
+    'checking' | 'running' | 'offline'
+  >('checking');
+  const [apiServerLatencyMs, setApiServerLatencyMs] = useState<number | null>(
+    null
+  );
+  const apiServerLabel = getApiServerLabel();
 
   // RLS Data Isolation: Only display Hubs, ACs, and Command History owned by currentUser
-  const activeUserId = currentUser?.id || 'user-demo-1';
-  const userEsp32Nodes = esp32Nodes.filter((n) => n.userId === activeUserId);
+  const activeUserId = currentUser?.id || '';
+  const userEsp32Nodes = currentUser
+    ? esp32Nodes.filter(
+        (n) =>
+          !n.userId ||
+          n.userId === activeUserId ||
+          n.userId === 'user-demo-1'
+      )
+    : [];
   const userHubIds = new Set(userEsp32Nodes.map((n) => n.id));
-  const userAppliances = appliances.filter((a) => userHubIds.has(a.esp32Id));
-  const userCommands = commands.filter((c) => userHubIds.has(c.esp32Id));
+  const userAppliances = currentUser
+    ? appliances.filter((a) => userHubIds.has(a.esp32Id))
+    : [];
+  const userCommands = currentUser
+    ? commands.filter((c) => userHubIds.has(c.esp32Id))
+    : [];
 
   useEffect(() => {
     const root = document.documentElement;
@@ -210,16 +306,37 @@ export default function ThermoSyncApp() {
     }
   }, [isDark]);
 
-  // Hydrate live actual data from Supabase via /api/iot and subscribe to Realtime changes
+  // Hydrate live actual data from Supabase via API and monitor Server API health
   useEffect(() => {
+    if (!currentUser) {
+      return;
+    }
+
     let isCancelled = false;
     let realtimeCleanup: (() => void) | null = null;
 
     const loadFromBackend = async () => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const startedAt = performance.now();
       try {
-        const res = await fetch(getIotApiUrl(), { cache: 'no-store' });
-        if (!res.ok) return;
+        const res = await fetch(getIotApiUrl(), {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        if (!res.ok) {
+          if (!isCancelled) {
+            setApiServerStatus('offline');
+            setApiServerLatencyMs(null);
+          }
+          return;
+        }
         const data = await res.json();
+        if (!isCancelled) {
+          setApiServerStatus('running');
+          setApiServerLatencyMs(Math.max(1, Math.round(performance.now() - startedAt)));
+        }
         if (isCancelled || data?.source !== 'supabase') return;
 
         if (Array.isArray(data.esp32Nodes)) {
@@ -297,10 +414,14 @@ export default function ThermoSyncApp() {
           };
         }
       } catch {
-        // Keep current state if network temporarily unavailable
+        clearTimeout(timeoutId);
+        if (!isCancelled) {
+          setApiServerStatus('offline');
+          setApiServerLatencyMs(null);
+        }
       } finally {
         if (!isCancelled) {
-          setIsLoadingData(false);
+          setHasLoadedOnce(true);
         }
       }
     };
@@ -308,7 +429,7 @@ export default function ThermoSyncApp() {
     refreshBackendRef.current = loadFromBackend;
     void loadFromBackend();
 
-    // Sync live ESP8266 heartbeat, telemetry, and AC state every 3s for real-time Next.js updates
+    // Sync live ESP8266 heartbeat, telemetry, and AC state every 3s for real-time updates
     const syncPollTimer = setInterval(() => {
       if (!isCancelled) void loadFromBackend();
     }, 3000);
@@ -335,7 +456,7 @@ export default function ThermoSyncApp() {
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       if (realtimeCleanup) realtimeCleanup();
     };
-  }, []);
+  }, [currentUser]);
 
   const persistIotMutation = (payload: Record<string, unknown>) => {
     void fetch(getIotApiUrl(), {
@@ -755,91 +876,6 @@ export default function ThermoSyncApp() {
       return { ok: true };
     } catch {
       return { ok: false };
-    }
-  };
-
-  const handleTriggerReplayIr = async (esp32Id: string, rawData?: string) => {
-    const node = esp32Nodes.find((n) => n.id === esp32Id);
-    try {
-      const res = await fetch(getIotApiUrl(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'hardware_command',
-          esp32Id,
-          esp32Name: node?.name || esp32Id,
-          firmwareCommand: 'replay_ir',
-          rawData,
-        }),
-      });
-      const json = await res.json();
-      if (json?.ok && json.command) {
-        setCommands((prev) => [json.command, ...prev]);
-        const execResult = await waitForEspCommandExecution(json.command.id);
-        if (execResult.executed) {
-          setCommands((prev) =>
-            prev.map((c) =>
-              c.id === json.command.id ? { ...c, status: 'executed' } : c
-            )
-          );
-          showToast(
-            'success',
-            'ESP8266 merespons: Sinyal asli remote dipancarkan ulang ke AC.'
-          );
-          if (refreshBackendRef.current) void refreshBackendRef.current();
-        } else {
-          showToast('error', 'ESP8266 tidak merespons perintah pancar ulang.');
-        }
-      } else {
-        showToast(
-          'error',
-          json?.error || 'Gagal memancarkan ulang sinyal remote.'
-        );
-      }
-    } catch {
-      showToast(
-        'error',
-        'Koneksi gagal saat memancarkan ulang sinyal remote.'
-      );
-    }
-  };
-
-  const handleTriggerTestIrHardware = async (esp32Id: string) => {
-    const node = esp32Nodes.find((n) => n.id === esp32Id);
-    try {
-      const res = await fetch(getIotApiUrl(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'hardware_command',
-          esp32Id,
-          esp32Name: node?.name || esp32Id,
-          firmwareCommand: 'test_ir',
-        }),
-      });
-      const json = await res.json();
-      if (json?.ok && json.command) {
-        setCommands((prev) => [json.command, ...prev]);
-        const execResult = await waitForEspCommandExecution(json.command.id);
-        if (execResult.executed) {
-          setCommands((prev) =>
-            prev.map((c) =>
-              c.id === json.command.id ? { ...c, status: 'executed' } : c
-            )
-          );
-          showToast(
-            'success',
-            'ESP8266 merespons: Sinyal tes berhasil dipancarkan.'
-          );
-          if (refreshBackendRef.current) void refreshBackendRef.current();
-        } else {
-          showToast('error', 'ESP8266 tidak merespons sinyal tes.');
-        }
-      } else {
-        showToast('error', json?.error || 'Gagal mengirim sinyal tes.');
-      }
-    } catch {
-      showToast('error', 'Koneksi gagal saat mengirim sinyal tes.');
     }
   };
 
@@ -1265,37 +1301,38 @@ export default function ThermoSyncApp() {
           <span>ThermoSync</span>
         </button>
 
-        {/* Zone 2: Desktop Nav Links */}
-        <nav
-          aria-label="Navigasi Utama"
-          className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-zinc-400"
-        >
-          {(
-            [
-              { id: 'dashboard', label: 'Dashboard' },
-              { id: 'controller', label: 'Remote AC' },
-              { id: 'scanner', label: 'Scanner' },
-              { id: 'devices', label: 'Devices' },
-              { id: 'history', label: 'Riwayat' },
-            ] as { id: NavSection; label: string }[]
-          ).map((item) => {
-            const active = activeNav === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveNav(item.id)}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
-                  active
-                    ? 'border-sky-500 text-slate-900 dark:text-zinc-50 font-semibold'
-                    : 'border-transparent hover:text-slate-900 dark:hover:text-zinc-200'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
+        {/* Zone 2: Desktop Nav Links (only when authenticated) */}
+        {currentUser && (
+          <nav
+            aria-label="Navigasi Utama"
+            className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-zinc-400"
+          >
+            {(
+              [
+                { id: 'dashboard', label: 'Dashboard' },
+                { id: 'controller', label: 'Remote' },
+                { id: 'devices', label: 'Devices' },
+                { id: 'history', label: 'Riwayat' },
+              ] as { id: NavSection; label: string }[]
+            ).map((item) => {
+              const active = activeNav === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveNav(item.id)}
+                  className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                    active
+                      ? 'border-sky-500 text-slate-900 dark:text-zinc-50 font-semibold'
+                      : 'border-transparent hover:text-slate-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+        )}
 
         {/* Zone 3: Top Nav Actions */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -1315,28 +1352,32 @@ export default function ThermoSyncApp() {
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setIsAuthModalOpen(true)}
-            className="h-8 sm:h-9 inline-flex items-center gap-1 rounded-lg sm:rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 sm:px-2.5 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-zinc-300"
-            title="Autentikasi & Isolasi Data"
-          >
-            <User className="w-3.5 h-3.5 text-sky-500 shrink-0" />
-            <span className="truncate max-w-[68px] sm:max-w-[100px]">
-              {currentUser ? currentUser.name.split(' ')[0] : 'Login'}
-            </span>
-          </button>
+          {currentUser && (
+            <>
+              <button
+                type="button"
+                onClick={() => setIsAuthModalOpen(true)}
+                className="h-8 sm:h-9 inline-flex items-center gap-1 rounded-lg sm:rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 sm:px-2.5 text-[11px] sm:text-xs font-medium text-slate-700 dark:text-zinc-300"
+                title="Akun & Logout"
+              >
+                <User className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                <span className="truncate max-w-[68px] sm:max-w-[100px]">
+                  {currentUser.name.split(' ')[0]}
+                </span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setScannerTargetEsp32Id(undefined);
-              setActiveNav('scanner');
-            }}
-            className="h-8 sm:h-9 px-2.5 sm:px-3 text-[11px] sm:text-xs font-bold text-white bg-sky-500 hover:bg-sky-400 rounded-lg sm:rounded-xl transition-colors whitespace-nowrap shrink-0 shadow-xs"
-          >
-            + Scan AC
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveNav('controller');
+                  setIsAddRemoteOpen(true);
+                }}
+                className="hidden sm:inline-flex items-center h-9 px-3 text-xs font-bold text-white bg-sky-500 hover:bg-sky-400 rounded-xl transition-colors whitespace-nowrap shrink-0 shadow-xs"
+              >
+                + Tambah Remote
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -1381,27 +1422,34 @@ export default function ThermoSyncApp() {
 
       {/* MAIN CONTENT VIEWPORT */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-6">
-        {!currentUser ? (
-          <div className="max-w-md mx-auto my-8 rounded-3xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 text-center space-y-4 shadow-sm">
-            <div className="w-12 h-12 rounded-2xl bg-sky-500/10 text-sky-500 flex items-center justify-center mx-auto">
-              <Shield className="w-6 h-6" />
-            </div>
-            <div className="space-y-1">
-              <h1 className="text-lg font-bold text-slate-900 dark:text-zinc-50">
-                Isolasi Data Aktif
+        {!authChecked ? (
+          <div className="max-w-md mx-auto my-12 rounded-3xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-8 text-center space-y-3 shadow-sm">
+            <Loader2 className="w-6 h-6 animate-spin text-sky-500 mx-auto" />
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              Memeriksa sesi login...
+            </p>
+          </div>
+        ) : !currentUser ? (
+          <div className="max-w-md mx-auto my-8 rounded-3xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 sm:p-7 space-y-5 shadow-md">
+            <div className="text-center space-y-2">
+              <div className="w-12 h-12 rounded-2xl bg-sky-500/10 text-sky-500 flex items-center justify-center mx-auto">
+                <Shield className="w-6 h-6" />
+              </div>
+              <h1 className="text-xl font-bold text-slate-900 dark:text-zinc-50">
+                Masuk ke ThermoSync
               </h1>
               <p className="text-xs text-slate-500 dark:text-zinc-400">
-                Silakan masuk dengan akun Anda untuk melihat dan mengontrol unit
-                Smart Hub serta AC milik Anda sendiri.
+                Masukkan email dan password untuk mengakses dashboard kontrol AC.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setIsAuthModalOpen(true)}
-              className="w-full min-h-[42px] rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs font-bold"
-            >
-              Masuk ke Akun
-            </button>
+            <LoginForm
+              onSignIn={(user) => {
+                setHasLoadedOnce(false);
+                setApiServerStatus('checking');
+                setStoredAuthSession(user);
+                showToast('success', `Selamat datang, ${user.name}.`);
+              }}
+            />
           </div>
         ) : (
           <AnimatePresence mode="wait">
@@ -1415,7 +1463,7 @@ export default function ThermoSyncApp() {
                 transition={{ duration: 0.18, ease: 'easeOut' }}
                 className="space-y-4 sm:space-y-5"
               >
-                {/* Clean Header: Dashboard Kontrol AC */}
+                {/* Clean Header: Dashboard Kontrol AC + Server API Status */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <h1 className="text-lg sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-zinc-50">
@@ -1423,8 +1471,58 @@ export default function ThermoSyncApp() {
                     </h1>
                   </div>
 
-                  {onlineDashboardNodes.length > 0 && (
-                    <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      role="status"
+                      className={`h-9 inline-flex items-center gap-2 rounded-xl border px-3 text-xs font-semibold shadow-2xs ${
+                        apiServerStatus === 'running'
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : apiServerStatus === 'offline'
+                            ? 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                            : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300'
+                      }`}
+                    >
+                      <Server className="w-3.5 h-3.5 shrink-0" />
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          apiServerStatus === 'running'
+                            ? 'bg-emerald-500 animate-pulse'
+                            : apiServerStatus === 'offline'
+                              ? 'bg-rose-500'
+                              : 'bg-amber-400 animate-pulse'
+                        }`}
+                      />
+                      <span>
+                        {apiServerLabel}:{' '}
+                        {apiServerStatus === 'running'
+                          ? 'Active / Running'
+                          : apiServerStatus === 'offline'
+                            ? 'Tidak Aktif'
+                            : 'Memeriksa...'}
+                      </span>
+                      {apiServerStatus === 'running' &&
+                        apiServerLatencyMs !== null && (
+                          <span className="text-[10px] font-mono opacity-75">
+                            {apiServerLatencyMs}ms
+                          </span>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setApiServerStatus('checking');
+                          if (refreshBackendRef.current) {
+                            void refreshBackendRef.current();
+                          }
+                        }}
+                        aria-label="Cek ulang status Server API"
+                        title="Cek ulang status Server API"
+                        className="ml-0.5 rounded-md p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    {onlineDashboardNodes.length > 0 && (
                       <button
                         type="button"
                         onClick={() => setActiveNav('controller')}
@@ -1433,8 +1531,8 @@ export default function ThermoSyncApp() {
                         <Sliders className="w-3.5 h-3.5 text-sky-500" />
                         <span>Remote</span>
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
 
                 {/* Room AC Control Card — Strictly Synchronized with Online ESP8266 */}
@@ -1939,7 +2037,7 @@ export default function ThermoSyncApp() {
               </motion.div>
             )}
 
-            {/* 2. UNIVERSAL AC CONTROLLER (/control/[applianceId]) */}
+            {/* 2. UNIFIED REMOTE AC & SCANNER */}
             {activeNav === 'controller' && (
               <motion.div
                 key="view-controller"
@@ -1951,38 +2049,18 @@ export default function ThermoSyncApp() {
                 <UniversalACController
                   appliances={userAppliances}
                   esp32Nodes={userEsp32Nodes}
+                  learnedIrCodes={learnedIrCodes}
                   selectedApplianceId={selectedApplianceId}
                   nowMs={nowMs}
+                  isAddRemoteOpen={isAddRemoteOpen}
+                  onAddRemoteOpenChange={setIsAddRemoteOpen}
+                  pendingApplianceActions={pendingApplianceActions}
                   onSelectAppliance={setSelectedApplianceId}
                   onDispatchStateChange={handleDispatchStateChange}
                   syncState={syncState}
-                  onRefreshSync={() => void handleRefreshLiveSync()}
-                  onApplyDynamicProtocol={handleApplyDynamicProtocol}
-                />
-              </motion.div>
-            )}
-
-            {/* 3. AUTOMATIC DEVICE SCANNER (/scanner) */}
-            {activeNav === 'scanner' && (
-              <motion.div
-                key="view-scanner"
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.18, ease: 'easeOut' }}
-              >
-                <AutomaticScannerWizard
-                  esp32Nodes={userEsp32Nodes}
-                  appliances={userAppliances}
-                  commands={userCommands}
-                  learnedIrCodes={learnedIrCodes}
-                  initialEsp32Id={scannerTargetEsp32Id}
-                  nowMs={nowMs}
-                  onRefreshSync={handleRefreshLiveSync}
+                  onRefreshSync={() => handleRefreshLiveSync()}
                   onTriggerLearnIr={handleTriggerLearnIr}
                   onTriggerStopLearnIr={handleTriggerStopLearnIr}
-                  onTriggerReplayIr={handleTriggerReplayIr}
-                  onTriggerTestIrHardware={handleTriggerTestIrHardware}
                   onSendTestIrSignal={handleSendTestIrSignal}
                   onApplyDynamicProtocol={handleApplyDynamicProtocol}
                   onSaveScannedAppliance={handleSaveScannedAppliance}
@@ -2043,43 +2121,44 @@ export default function ThermoSyncApp() {
         )}
       </main>
 
-      {/* MOBILE FIXED BOTTOM TAB BAR (< 1024px) */}
-      <nav
-        aria-label="Navigasi Bawah Mobile"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border-t border-slate-200 dark:border-zinc-800 grid grid-cols-5 items-center px-1"
-      >
-        {(
-          [
-            { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-            { id: 'controller', label: 'Remote', icon: Sliders },
-            { id: 'scanner', label: 'Scanner', icon: Scan },
-            { id: 'devices', label: 'Devices', icon: Cpu },
-            { id: 'history', label: 'Riwayat', icon: History },
-          ] as {
-            id: NavSection;
-            label: string;
-            icon: React.ComponentType<{ className?: string }>;
-          }[]
-        ).map((item) => {
-          const Icon = item.icon;
-          const active = activeNav === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveNav(item.id)}
-              className={`min-h-[48px] flex flex-col items-center justify-center rounded-xl text-[10px] font-semibold tracking-tight transition-colors ${
-                active
-                  ? 'text-sky-500'
-                  : 'text-slate-500 dark:text-zinc-400'
-              }`}
-            >
-              <Icon className="w-5 h-5 mb-0.5" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
+      {/* MOBILE FIXED BOTTOM TAB BAR (< 1024px, only when authenticated) */}
+      {currentUser && (
+        <nav
+          aria-label="Navigasi Bawah Mobile"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border-t border-slate-200 dark:border-zinc-800 grid grid-cols-4 items-center px-1"
+        >
+          {(
+            [
+              { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+              { id: 'controller', label: 'Remote', icon: Sliders },
+              { id: 'devices', label: 'Devices', icon: Cpu },
+              { id: 'history', label: 'Riwayat', icon: History },
+            ] as {
+              id: NavSection;
+              label: string;
+              icon: React.ComponentType<{ className?: string }>;
+            }[]
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = activeNav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveNav(item.id)}
+                className={`min-h-[48px] flex flex-col items-center justify-center rounded-xl text-[10px] font-semibold tracking-tight transition-colors ${
+                  active
+                    ? 'text-sky-500'
+                    : 'text-slate-500 dark:text-zinc-400'
+                }`}
+              >
+                <Icon className="w-5 h-5 mb-0.5" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       {/* AUTH MODAL */}
       <AuthModal
@@ -2087,18 +2166,25 @@ export default function ThermoSyncApp() {
         onClose={() => setIsAuthModalOpen(false)}
         currentUser={currentUser}
         onSignIn={(user) => {
-          setCurrentUser(user);
-          const firstUserHub = esp32Nodes.find((n) => n.userId === user.id);
+          setHasLoadedOnce(false);
+          setApiServerStatus('checking');
+          setStoredAuthSession(user);
+          const firstUserHub = esp32Nodes.find(
+            (n) => !n.userId || n.userId === user.id || n.userId === 'user-demo-1'
+          );
           if (firstUserHub) {
             const firstAc = appliances.find(
               (a) => a.esp32Id === firstUserHub.id
             );
             if (firstAc) setSelectedApplianceId(firstAc.id);
           }
-          showToast('success', `Sesi aktif: ${user.name} (Isolasi Data RLS)`);
+          showToast('success', `Selamat datang, ${user.name}.`);
         }}
         onSignOut={() => {
-          setCurrentUser(null);
+          void getSupabaseClient().auth.signOut();
+          setStoredAuthSession(null);
+          setHasLoadedOnce(false);
+          setActiveNav('dashboard');
           showToast('warning', 'Sesi keluar.');
         }}
       />

@@ -979,7 +979,11 @@ def api_esp():
         touch_live_presence(node_id=node_id)
 
         mem_cmds = take_pending_commands_mem(node_id)
-        seen_ids = {c["id"] for c in mem_cmds}
+        with _store_lock:
+            active_mem_ids = {
+                c["id"] for c in _pending_queue.get(node_id, [])
+            }
+            seen_ids = set(active_mem_ids) | set(_executed_ids.keys())
         combined = list(mem_cmds)
 
         now_s = time.time()
@@ -1673,6 +1677,10 @@ def api_iot():
                 }
             )
         ok, err = sb_upsert("esp32_nodes", db_payload, "id")
+        if not ok and err and "column" in err.lower() and isinstance(node.get("pzem"), dict):
+            for col in ("voltage", "current", "power", "energy", "frequency", "pf"):
+                db_payload.pop(col, None)
+            ok, err = sb_upsert("esp32_nodes", db_payload, "id")
         return jsonify({"ok": ok, "persisted": ok, "error": err, "node": node})
 
     if action == "delete_node":
@@ -1718,7 +1726,7 @@ def api_iot():
     if action == "clear_history":
         esp32_ids = body.get("esp32Ids")
         if isinstance(esp32_ids, list) and esp32_ids:
-            joined = ",".join(str(x) for x in esp32_ids)
+            joined = ",".join(f'"{str(x)}"' for x in esp32_ids)
             ok, err = sb_delete("device_commands", {"esp32_id": f"in.({joined})"})
             return jsonify({"ok": ok, "error": err})
         return jsonify({"ok": True})
